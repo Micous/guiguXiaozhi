@@ -102,6 +102,11 @@ class TurnState:
     needs_review: bool = False
     needs_review_reasons: List[str] = field(default_factory=list)
 
+    # ---- B4：本次 Run 的 Turn 身份（由 _run_body 从 RunContext 填写）----
+    # 落库消息用它们生成稳定 message_id 与 Turn 关联字段；不参与业务判定。
+    run_id: Optional[str] = None
+    turn_id: Optional[str] = None
+
     # ---- 查询能力 ----
 
     def tool_can_execute(self) -> bool:

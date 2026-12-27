@@ -23,6 +23,7 @@ from typing import Any, AsyncIterator, Callable, Dict, Iterable, List, Optional
 from xiaozhi.core.event import AgentEndEvent, AgentStartEvent, Event
 from xiaozhi.core.message import Role, ToolCall, Message
 from xiaozhi.memory.context import ContextAssembler
+from xiaozhi.memory.service import MemoryService
 from xiaozhi.memory.store import ConversationStore
 from xiaozhi.ops.bounded_io import run_sync_io, run_sync_io_protected
 from xiaozhi.ops.metrics import MetricsCollector
@@ -98,6 +99,10 @@ class AgentEngine(EnginePhases):
         self.request_timeout = request_timeout
         self.tool_failure_threshold = max(1, tool_failure_threshold)
         self.persister = ConversationPersister()
+        # B4：会话记忆协调者（无状态，可并发共享）。负责 Turn 身份、历史读取
+        # 的 revision / 未完成 Turn 识别、保存结果确认；存储实例由调用点按次
+        # 传入（self.conversation_store），构造后替换仍生效。
+        self.memory_service = MemoryService()
         # P2 患者画像（灰度：profile_enabled=false 时两者均为 None，行为与一期完全一致）
         self.profile_injector = profile_injector
         self.profile_service = profile_service
@@ -336,6 +341,7 @@ class AgentEngine(EnginePhases):
                     result=result,
                     trace_id=trace_id,
                     started=started,
+                    run_ctx=run_ctx,
                 ):
                     yield _ev
                 return
@@ -353,6 +359,7 @@ class AgentEngine(EnginePhases):
                     result=result,
                     trace_id=trace_id,
                     started=started,
+                    run_ctx=run_ctx,
                 ):
                     yield _ev
                 return
@@ -385,6 +392,7 @@ class AgentEngine(EnginePhases):
                         result=result,
                         trace_id=trace_id,
                         started=started,
+                        run_ctx=run_ctx,
                     ):
                         yield _ev
                     return
@@ -401,6 +409,9 @@ class AgentEngine(EnginePhases):
 
             # 3. 请求级跨轮状态（工具跟踪/纠正重试/文本账本的单一事实来源）
             state = self._new_turn_state(history, prep["operation_request"])
+            # B4：本次 Run 的 Turn 身份贯穿落库（稳定 message_id / run_id / turn_id）
+            state.run_id = run_ctx.run_id
+            state.turn_id = run_ctx.turn_id
             # B3-3：本次 Run 的独立任务追踪绑定（后续工具执行/收尾统一从这里取）
             state.task_tracker = task_tracker
             # Phase 4：写操作模式（Response Gate 的完成态确定性门控）

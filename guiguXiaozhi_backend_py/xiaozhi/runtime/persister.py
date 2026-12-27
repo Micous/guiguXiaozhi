@@ -10,19 +10,48 @@
 职责：从 (history, user_input, state, tool_calls) 组装出**经过序列校验**的
 落库消息列表。存储写入（store.save）与失败降级事件仍由 engine 负责——
 这里只管"组装出正确的数据"，不碰 IO。
+
+B4（Message ID / Turn ID）：新增消息带上 ``run_id`` / ``turn_id``，并在
+``turn_id`` 存在时生成**确定性** ``message_id``（``{turn_id}:user`` /
+``{turn_id}:assistant:tools`` / ``{turn_id}:tool:{tool_call_id}`` /
+``{turn_id}:assistant:final``）—— 同一 Turn 重放/重试时身份不变（存储按
+``message_id`` 幂等去重）；不同 Turn 即使内容完全相同，身份也不同（两条
+合法消息都保留）。历史消息原样保留，不重新编号。
 """
 
 from __future__ import annotations
 
 import logging
 from dataclasses import replace
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 from xiaozhi.core.message import Message, Role, ToolCall
 from xiaozhi.runtime.state import TurnState
 from xiaozhi.security.masking import mask_pii_in_text, mask_sensitive_args
 
 logger = logging.getLogger(__name__)
+
+
+def _turn_message(
+    message: Message,
+    *,
+    suffix: str,
+    turn_id: Optional[str],
+    run_id: Optional[str],
+) -> Message:
+    """为本次 Turn 新增的消息打上稳定身份与关联字段。
+
+    ``turn_id`` 为空（未走引擎的独立调用 / 旧测试）时保持消息默认随机
+    ``message_id``，行为与改造前一致。
+    """
+    if not turn_id:
+        return message
+    return replace(
+        message,
+        message_id=f"{turn_id}:{suffix}",
+        run_id=run_id,
+        turn_id=turn_id,
+    )
 
 
 class ConversationPersister:
@@ -35,9 +64,21 @@ class ConversationPersister:
         state: TurnState,
         tool_calls: Sequence[ToolCall],
         fallback_text: str = "",
+        *,
+        run_id: Optional[str] = None,
+        turn_id: Optional[str] = None,
     ) -> List[Message]:
+        run_id = run_id if run_id is not None else getattr(state, "run_id", None)
+        turn_id = turn_id if turn_id is not None else getattr(state, "turn_id", None)
         new_messages = list(history)
-        new_messages.append(Message.user(user_input))
+        new_messages.append(
+            _turn_message(
+                Message.user(user_input),
+                suffix="user",
+                turn_id=turn_id,
+                run_id=run_id,
+            )
+        )
 
         outcome_meta: Dict[str, Any] = {}
         if state.booking_executed_success:
@@ -49,10 +90,15 @@ class ConversationPersister:
             # 叙述段独立存进 assistant(tool_calls)（第七轮：叙述句进历史
             # 会教模型下一轮照抄句式零工具调用）
             new_messages.append(
-                Message(
-                    role=Role.ASSISTANT,
-                    content=state.narrative_text,
-                    tool_calls=list(tool_calls),
+                _turn_message(
+                    Message(
+                        role=Role.ASSISTANT,
+                        content=state.narrative_text,
+                        tool_calls=list(tool_calls),
+                    ),
+                    suffix="assistant:tools",
+                    turn_id=turn_id,
+                    run_id=run_id,
                 )
             )
         else:
@@ -61,26 +107,45 @@ class ConversationPersister:
             # 无 tool_calls 轮更新）；第一轮文本已流出无法撤回，但绝不能再进历史。
             # final_reply_text 为空（如轮数耗尽全是工具轮）时退回流式累积文本。
             new_messages.append(
-                Message(
-                    role=Role.ASSISTANT,
-                    content=state.final_or(fallback_text),
-                    metadata=outcome_meta,
+                _turn_message(
+                    Message(
+                        role=Role.ASSISTANT,
+                        content=state.final_or(fallback_text),
+                        metadata=outcome_meta,
+                    ),
+                    suffix="assistant:final",
+                    turn_id=turn_id,
+                    run_id=run_id,
                 )
             )
 
         # 工具结果按序落库：assistant(tool_calls) 之后必须跟得上对应的 tool
         # 消息（tool_call_id 配对），否则下一请求组装出的历史是模型无法
-        # 理解的残缺序列
-        new_messages.extend(state.persisted_tool_results)
+        # 理解的残缺序列。B4：为工具结果补上同一 Turn 的稳定身份。
+        for index, tool_message in enumerate(state.persisted_tool_results):
+            suffix = f"tool:{tool_message.tool_call_id or index}"
+            new_messages.append(
+                _turn_message(
+                    tool_message,
+                    suffix=suffix,
+                    turn_id=turn_id,
+                    run_id=run_id,
+                )
+            )
 
         if tool_calls:
             closing_text = state.final_or(fallback_text)
             if closing_text.strip():
                 new_messages.append(
-                    Message(
-                        role=Role.ASSISTANT,
-                        content=closing_text,
-                        metadata=outcome_meta,
+                    _turn_message(
+                        Message(
+                            role=Role.ASSISTANT,
+                            content=closing_text,
+                            metadata=outcome_meta,
+                        ),
+                        suffix="assistant:final",
+                        turn_id=turn_id,
+                        run_id=run_id,
                     )
                 )
 

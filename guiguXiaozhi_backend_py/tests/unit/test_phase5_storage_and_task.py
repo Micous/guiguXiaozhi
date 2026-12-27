@@ -204,12 +204,18 @@ async def test_concurrent_write_does_not_lose_messages():
 
 
 async def test_merge_messages_keeps_both_sides_without_duplication():
-    ours = [Message.user("A"), Message.user("B")]
-    theirs = [Message.user("A"), Message.user("C")]
+    """B4：合并去重只按 message_id —— 同一条消息不重复，内容相同也不同条。"""
+    shared = Message.user("A")  # 两侧都有的同一条消息（同一 message_id）
+    ours = [shared, Message.user("B")]
+    theirs = [shared, Message.user("C")]
     merged = _merge_messages(ours, theirs)
     contents = [m.content for m in merged]
-    assert contents.count("A") == 1, "重复消息未被去重"
+    assert contents.count("A") == 1, "同一条消息（同 message_id）未被去重"
     assert "B" in contents and "C" in contents
+    # 内容完全相同但 message_id 不同 = 两条合法消息，必须都保留
+    same_text = _merge_messages([Message.user("你好")], [Message.user("你好")])
+    assert [m.content for m in same_text] == ["你好", "你好"]
+    assert same_text[0].message_id != same_text[1].message_id
 
 
 def test_production_store_assembly_never_wraps_file_fallback():

@@ -8,7 +8,9 @@ B2：``_chat_turn`` → ``runtime/model_runner.py`` 的 ``ModelRunner``、
 ``_run_loop`` → ``runtime/loop_controller.py`` 的 ``LoopController``、
 ``_execute_tools`` → ``runtime/tool_coordinator.py`` 的 ``ToolCoordinator``；
 B3-4：``_finalize_response_gate`` / ``_persist_and_extract`` / ``_finalize``
-→ ``runtime/run_finalizer.py`` 的 ``RunFinalizer``。
+→ ``runtime/run_finalizer.py`` 的 ``RunFinalizer``；
+B4：``_load_history`` 走 ``memory/service.py`` 的 ``MemoryService``（revision /
+未完成 Turn 识别），落库经 ``MemoryService.persist_turn`` 确认持久化结果。
 本文件只保留委托壳，其余阶段（短路收尾）仍按后续批次逐步迁移。
 """
 
@@ -17,10 +19,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, List
+from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, List, Optional
 
 if TYPE_CHECKING:  # 仅供类型标注，避免与 engine.py 循环导入
     from xiaozhi.runtime.engine import AgentEngineResultHolder
+    from xiaozhi.runtime.run_context import RunContext
 
 from xiaozhi.core.event import (
     DegradedEvent,
@@ -32,6 +35,7 @@ from xiaozhi.core.event import (
 )
 from xiaozhi.core.message import Message, ToolCall
 from xiaozhi.core.tool import ToolResult
+from xiaozhi.memory.service import MemoryService
 from xiaozhi.models.quality import booking_executed_in_history, corrective_prompt
 from xiaozhi.ops.bounded_io import run_sync_io
 from xiaozhi.reliability.resilience import degraded_reply
@@ -112,6 +116,7 @@ class EnginePhases:
         result: "AgentEngineResultHolder",
         trace_id: str,
         started: float,
+        run_ctx: Optional["RunContext"] = None,
     ) -> AsyncIterator[Event]:
         """Phase 7：急症/越界请求的确定性收尾（不检索、不调模型、不调工具）。
 
@@ -123,7 +128,9 @@ class EnginePhases:
         落库仍走三段式（只有 user + assistant 两条）：固定话术必须进历史，
         否则下一轮用户说"刚才那个怎么办"时上下文是断的。
         """
-        state = self._new_turn_state(history, operation_request=False)
+        state = self._stamp_run_identity(
+            self._new_turn_state(history, operation_request=False), run_ctx
+        )
         state.set_final_reply(verdict.reply)
         result.text = verdict.reply
 
@@ -168,6 +175,7 @@ class EnginePhases:
         result: "AgentEngineResultHolder",
         trace_id: str,
         started: float,
+        run_ctx: Optional["RunContext"] = None,
     ) -> AsyncIterator[Event]:
         """纯问候的确定性快路径：不检索、不调模型、不调工具，首句秒回。
 
@@ -182,7 +190,9 @@ class EnginePhases:
             下一轮"刚才那个…"的上下文是断的；
           * 走 ``_finalize`` 收口指标与结束事件，trace 里留 ``greeting.fast_path``。
         """
-        state = self._new_turn_state(history, operation_request=False)
+        state = self._stamp_run_identity(
+            self._new_turn_state(history, operation_request=False), run_ctx
+        )
         state.set_final_reply(GREETING_REPLY)
         result.text = GREETING_REPLY
 
@@ -219,6 +229,7 @@ class EnginePhases:
         result: "AgentEngineResultHolder",
         trace_id: str,
         started: float,
+        run_ctx: Optional["RunContext"] = None,
     ) -> AsyncIterator[Event]:
         """预约填单里的非法科室：不检索、不调模型、不调工具、不弹审批窗。
 
@@ -227,7 +238,9 @@ class EnginePhases:
         必须在审批门控看到这次写操作**之前**收尾 —— 否则用户会为一个
         注定失败的预约点确认（2026-11-12 真机：内科 → 确认 → 43s 后被拒）。
         """
-        state = self._new_turn_state(history, operation_request=False)
+        state = self._stamp_run_identity(
+            self._new_turn_state(history, operation_request=False), run_ctx
+        )
         state.set_final_reply(verdict.reply)
         result.text = verdict.reply
 
@@ -442,11 +455,20 @@ class EnginePhases:
     # ---------- 编排子步骤（run 的单一职责拆分，逻辑自 run() 原样平移） ----------
 
     async def _load_history(self, memory_id: str, trace_id: str) -> List[Message]:
-        """读会话历史（最近 20 条），留 memory.load 跨度。"""
+        """读会话历史（最近 20 条）+ revision / 未完成 Turn 识别（B4），留 memory.load 跨度。"""
+        service = getattr(self, "memory_service", None) or MemoryService()
         with trace_span("memory.load", trace_id=trace_id) as memory_span:
-            history = await self.conversation_store.load(memory_id, limit=20)
-            memory_span.set_attribute("message_count", len(history))
-        return history
+            loaded = await service.load_history(
+                self.conversation_store, memory_id, limit=20
+            )
+            memory_span.set_attribute("message_count", len(loaded.messages))
+            memory_span.set_attribute("revision", loaded.revision)
+            if loaded.incomplete_turn_ids:
+                memory_span.set_attribute(
+                    "incomplete_turns", len(loaded.incomplete_turn_ids)
+                )
+                self.metrics.inc("memory_incomplete_turn_total")
+        return loaded.messages
 
     def _new_turn_state(self, history: List[Message], operation_request: bool) -> TurnState:
         """请求级跨轮状态（E2 收敛）。
@@ -458,6 +480,16 @@ class EnginePhases:
             prior_booking=booking_executed_in_history(history),
             operation_request=operation_request,
         )
+
+    @staticmethod
+    def _stamp_run_identity(
+        state: TurnState, run_ctx: Optional["RunContext"]
+    ) -> TurnState:
+        """B4：把本次 Run 的 run_id / turn_id 写入 TurnState（落库身份关联）。"""
+        if run_ctx is not None:
+            state.run_id = run_ctx.run_id
+            state.turn_id = run_ctx.turn_id
+        return state
 
     def _approval_enabled(self) -> bool:
         """审批闭环是否已装配（写操作需一次性确认）。
@@ -964,8 +996,9 @@ class EnginePhases:
     ) -> AsyncIterator[Event]:
         """兼容委托壳：落库 + 画像抽取已迁到 ``RunFinalizer``（B3-4）。
 
-        ``persister`` / ``conversation_store`` / ``profile_service`` 按每次
-        调用从 self 现取（构造后替换依赖的既有装配与单测方式继续生效）。
+        ``persister`` / ``memory_service`` / ``conversation_store`` /
+        ``profile_service`` 按每次调用从 self 现取（构造后替换依赖的既有
+        装配与单测方式继续生效）。
         """
         async for _ev in self._run_finalizer.persist_and_extract(
             memory_id=memory_id,
@@ -977,6 +1010,8 @@ class EnginePhases:
             persister=self.persister,
             conversation_store=self.conversation_store,
             profile_service=self.profile_service,
+            memory_service=getattr(self, "memory_service", None) or MemoryService(),
+            metrics=self.metrics,
         ):
             yield _ev
 

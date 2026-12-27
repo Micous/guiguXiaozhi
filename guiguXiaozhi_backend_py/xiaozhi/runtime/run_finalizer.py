@@ -13,10 +13,10 @@
 ``AgentEndEvent``）。
 
 跨文件依赖的处理：三个阶段的全部运行时依赖（``metrics`` / ``persister`` /
-``conversation_store`` / ``profile_service`` / ``task_tracker``）都由
-``EnginePhases`` 的委托壳**按每次调用传入**，协作者实例本身不保存任何
-请求级状态（与 ModelRunner / LoopController / ToolCoordinator 一致），
-因此构造后替换引擎依赖的既有装配与单测方式继续生效。
+``conversation_store`` / ``profile_service`` / ``memory_service`` /
+``task_tracker``）都由 ``EnginePhases`` 的委托壳**按每次调用传入**，协作者
+实例本身不保存任何请求级状态（与 ModelRunner / LoopController /
+ToolCoordinator 一致），因此构造后替换引擎依赖的既有装配与单测方式继续生效。
 
 终态语义（B3-3 定死，本批只平移不改语义）：``finalize`` 的第一个参数
 ``outcome`` 是 Run 级事实（``completed`` / ``cancelled`` / ``error`` /
@@ -46,12 +46,15 @@ from xiaozhi.core.event import (
     TextResponseEvent,
 )
 from xiaozhi.core.message import Message
+from xiaozhi.memory.service import MemoryService
 from xiaozhi.ops.bounded_io import run_sync_io_protected
 from xiaozhi.reliability.tracing import trace_span
 from xiaozhi.runtime.response_gate import curate_final_reply
 from xiaozhi.runtime.state import TurnState
 
 logger = logging.getLogger(__name__)
+
+_DEFAULT_MEMORY_SERVICE = MemoryService()
 
 
 def terminal_status(
@@ -142,8 +145,20 @@ class RunFinalizer:
         persister,
         conversation_store,
         profile_service,
+        memory_service=None,
+        metrics=None,
     ) -> AsyncIterator[Event]:
-        """落库（失败不阻断，组装逻辑见 runtime/persister.py）+ 画像抽取钩子。"""
+        """落库（失败不阻断，组装逻辑见 runtime/persister.py）+ 画像抽取钩子。
+
+        B4：经 ``MemoryService.persist_turn`` 保存并确认持久化结果 ——
+        ``persisted=False``（例如非 strict 的 Mongo 在 CAS 冲突重试耗尽后
+        放弃写入）按 memory 降级事件暴露，且不触发画像抽取；"记忆未保存"是
+        降级事实，**不是**业务写操作结果未知（后者由 state 的写结果账本 /
+        任务 UNKNOWN 表达，两者不混）。
+        """
+        memory_service = memory_service or _DEFAULT_MEMORY_SERVICE
+        run_id = getattr(state, "run_id", None)
+        turn_id = getattr(state, "turn_id", None)
         with trace_span("memory.write", trace_id=trace_id) as write_span:
             try:
                 new_messages = persister.build(
@@ -152,8 +167,35 @@ class RunFinalizer:
                     state,
                     result.tool_calls,
                     fallback_text=result.text,
+                    run_id=run_id,
+                    turn_id=turn_id,
                 )
-                await conversation_store.save(memory_id, new_messages)
+                outcome = await memory_service.persist_turn(
+                    conversation_store,
+                    memory_id,
+                    new_messages,
+                    turn_id=turn_id,
+                )
+                if not outcome.persisted:
+                    write_span.set_error(f"memory not persisted: {outcome.reason}")
+                    result.degraded = True
+                    if metrics is not None:
+                        metrics.inc("memory_save_not_persisted_total")
+                    logger.warning(
+                        "会话 %s 消息未持久化：trace=%s reason=%s conflict=%s",
+                        memory_id,
+                        trace_id,
+                        outcome.reason,
+                        outcome.conflict,
+                    )
+                    yield DegradedEvent(
+                        trace_id=trace_id,
+                        metadata={
+                            "component": "memory",
+                            "reason": outcome.reason or "not_persisted",
+                        },
+                    )
+                    return
                 # ---- 画像抽取（P2-M6，fire-and-forget）----
                 # 落库成功后才触发；失败只记日志，绝不影响本轮响应。
                 if profile_service is not None:
@@ -165,6 +207,8 @@ class RunFinalizer:
             except Exception as exc:
                 write_span.set_error(f"{type(exc).__name__}: {exc}")
                 result.degraded = True
+                if metrics is not None:
+                    metrics.inc("memory_save_not_persisted_total")
                 yield DegradedEvent(
                     trace_id=trace_id,
                     metadata={"component": "memory", "error": str(exc)},

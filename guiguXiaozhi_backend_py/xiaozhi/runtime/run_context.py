@@ -68,6 +68,9 @@ class RunContext:
     ``deadline_monotonic`` 是**绝对**时刻（``monotonic`` 基准），不是时长；
     ``timeout_seconds=None`` 表示不限时，用 ``inf`` 表达，保证 ``expired``
     恒为 False，不需要在调用点到处写 ``if timeout is not None``。
+
+    ``turn_id``（B4）标识本次 Run 对应的对话 Turn：每次 Run 生成新的
+    ``turn_id``，贯穿落库消息的 ``message_id`` / ``turn_id`` 关联。
     """
 
     run_id: str
@@ -78,6 +81,7 @@ class RunContext:
     started_monotonic: float
     deadline_monotonic: float
     cancellation: CancellationScope
+    turn_id: str = ""
 
     @classmethod
     def create(
@@ -103,6 +107,7 @@ class RunContext:
             started_monotonic=started,
             deadline_monotonic=started + timeout,
             cancellation=CancellationScope(),
+            turn_id=f"turn-{secrets.token_hex(12)}",
         )
 
     @property
@@ -131,6 +136,7 @@ class RunContext:
         """可观测字段；不含任何患者 PII（subject_id 已在上层脱敏口径内）。"""
         return {
             "run_id": self.run_id,
+            "turn_id": self.turn_id,
             "request_id": self.request_id,
             "trace_id": self.trace_id,
             "session_id": self.session_id,

@@ -21,9 +21,19 @@ Phase 5（2026-11-11 审计 P1-01 加固）：
     伪装成"新会话/空历史"；production 组合根必须用 strict 且不包 Resilient
     （Mongo 挂了 → 聊天 503 快速失败，绝不静默降级到本地文件）；
   * Mongo 文档带 ``version`` 字段做 CAS 条件更新 —— 跨实例并发保存同一
-    会话时，过期写入不会直接覆盖：先重读合并（按消息签名去重）再重试，
-    彻底失败才报 ``ConcurrentWriteConflict``（非 strict 则留痕继续）；
+    会话时，过期写入不会直接覆盖；
   * ``ping()``：有界存活探测（chat 前置探活 → 503、/ready 探针复用）。
+
+B4（Message ID / Turn ID / revision-CAS）：
+  * 合并去重**只按 ``message_id``**，不再按文本内容签名 —— 用户连续两次
+    输入同一句话是两条合法消息，内容相同不代表同一条消息；
+  * 每次写入在 CAS 成功后 ``revision + 1``；读取用 ``load_with_revision``
+    返回明确版本；``save`` 返回 :class:`SaveResult`（本次消息是否已持久化），
+    调用方据此区分"记忆未保存"与"业务写操作结果未知"；
+  * 新消息（``sequence is None``）在写入时按会话内最大 ``sequence`` 递增
+    分配序号，跨实例由 CAS 串行化保证单调；
+  * 重放同一批消息（相同 ``message_id``）时合并结果与库内一致 → 不产生
+    写入、``revision`` 不变（幂等）。
 """
 
 from __future__ import annotations
@@ -35,8 +45,9 @@ import os
 import threading
 import time
 from abc import ABC, abstractmethod
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from xiaozhi.ops.bounded_io import get_bounded_io
 
@@ -61,43 +72,73 @@ class ConcurrentWriteConflict(RepositoryError):
         super().__init__("concurrent_write_conflict", message)
 
 
-def _message_signature(message: Message) -> str:
-    """消息语义签名 —— 合并两份历史时按内容判等。
+@dataclass(frozen=True)
+class SaveResult:
+    """一次会话写入的结果（B4）。
 
-    **只用语义字段**，不能用 ``to_dict()`` 全量：后者含 ``message_id`` 与
-    ``timestamp``（每条消息都不同），两条内容相同的历史消息签名会不相等
-    → 去重失效 → 合并后出现重复消息（实测踩过）。
+    ``persisted`` 为 False 表示本次消息**没有**写进存储（例如非 strict 的
+    Mongo 在 CAS 冲突重试耗尽后放弃写入）—— 调用方必须把"记忆未保存"作为
+    降级事实暴露出来，不能当成成功，也不能与"业务写操作结果未知"混为一类。
     """
-    return json.dumps(
-        {
-            "role": message.role.value,
-            "content": message.content,
-            "tool_call_id": message.tool_call_id,
-            "tool_name": message.tool_name,
-            "tool_calls": [
-                {"id": c.id, "name": c.name, "arguments": c.arguments}
-                for c in message.tool_calls
-            ],
-        },
-        ensure_ascii=False,
-        sort_keys=True,
-        default=str,
-    )
+
+    persisted: bool
+    revision: int = 0
+    conflict: bool = False
+    reason: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "persisted": self.persisted,
+            "revision": self.revision,
+            "conflict": self.conflict,
+            "reason": self.reason,
+        }
 
 
 def _merge_messages(ours: List[Message], theirs: List[Message]) -> List[Message]:
     """合并两份会话历史：theirs（库里最新）为基底，ours 里库里没有的消息追加在后。
 
-    顺序语义：共同前缀保持库里顺序；本实例新写的消息（对方实例还没看到的）
-    排在末尾 —— 与"后写者追加"的直觉一致，避免消息乱序。
+    B4：**只按 ``message_id`` 判等**。内容相同但 ``message_id`` 不同 = 两条
+    合法消息（用户连续两次说"你好"），必须都保留；``message_id`` 相同 =
+    同一条消息（重放/重试），只保留库里那一份，绝不重复写。
+    ``message_id`` 为空的消息无法证明身份，按"互不相同"处理（保守追加）。
     """
-    seen = {_message_signature(m) for m in theirs}
+    seen = {m.message_id for m in theirs if m.message_id}
     merged = list(theirs)
     for message in ours:
-        if _message_signature(message) not in seen:
-            merged.append(message)
-            seen.add(_message_signature(message))
+        message_id = message.message_id
+        if message_id and message_id in seen:
+            continue
+        merged.append(message)
+        if message_id:
+            seen.add(message_id)
     return merged
+
+
+def _assign_sequences(messages: List[Message]) -> List[Message]:
+    """为尚未分配 ``sequence`` 的消息按顺序分配会话内单调序号。
+
+    已有 ``sequence`` 的消息（库里读出的历史）保持原值；新消息从当前最大
+    序号往后递增。返回新列表（不原地改调用方对象）。
+    """
+    base = max(
+        (m.sequence for m in messages if isinstance(m.sequence, int)), default=0
+    )
+    next_sequence = base
+    assigned: List[Message] = []
+    for message in messages:
+        if message.sequence is None:
+            next_sequence += 1
+            assigned.append(replace(message, sequence=next_sequence))
+        else:
+            next_sequence = max(next_sequence, message.sequence)
+            assigned.append(message)
+    return assigned
+
+
+def _same_identity(ours: List[Message], theirs: List[Message]) -> bool:
+    """两份消息序列的 ``message_id`` 序列是否完全一致（用于幂等短路）。"""
+    return [m.message_id for m in ours] == [m.message_id for m in theirs]
 
 
 def _decode_messages(raw: Any, memory_id: str) -> List[Message]:
@@ -122,17 +163,35 @@ def _decode_messages(raw: Any, memory_id: str) -> List[Message]:
 
 
 class ConversationStore(ABC):
-    """会话消息存储（带每会话写锁与容量上限）"""
+    """会话消息存储（带每会话写锁、容量上限、revision / CAS 语义）。
+
+    B4 契约：
+      * ``load``：读最近 limit 条（兼容旧调用方）；
+      * ``load_with_revision``：读消息 + 当前 ``revision``（缺失时 0）；
+      * ``save``：按 ``message_id`` 合并后写入（覆盖式保存改为"不丢消息的
+        幂等合并"），返回 :class:`SaveResult`；CAS 冲突时重读最新版本再
+        合并重试，最多 ``_CAS_MAX_ATTEMPTS`` 次；
+      * ``append``：追加一条（同 ``message_id`` 幂等，不重复写）。
+
+    子类最少实现 ``load`` / ``_save_locked`` / ``clear`` / ``close`` 即可
+    工作（``load_with_revision`` 退回 ``(load, 0)``，``_write_cas`` 退回
+    无条件写）；需要真实 revision / CAS 的实现覆写 ``load_with_revision``
+    与 ``_write_cas``。
+    """
+
+    _CAS_MAX_ATTEMPTS = 3
+    # 冲突重试耗尽时：True → 抛 ConcurrentWriteConflict；False → 返回未持久化结果
+    _raise_on_conflict = True
 
     def __init__(self, max_messages: int = 200) -> None:
         self.max_messages = max(1, int(max_messages))
         self._write_locks: Dict[str, asyncio.Lock] = {}
 
     def _write_lock(self, memory_id: str) -> asyncio.Lock:
-        """同一 memory_id 的写操作串行化。
+        """同一 memory_id 的写操作串行化（仅进程内）。
 
-        并发请求对同一会话做 load+save 会互相覆盖（丢消息）；
-        单事件循环内用 asyncio.Lock 即可保证读改写的原子性。
+        跨实例顺序由数据库 revision / CAS 保证（B4）；这里只消除同进程
+        并发请求之间的无谓冲突。
         """
         lock = self._write_locks.get(memory_id)
         if lock is None:
@@ -151,7 +210,7 @@ class ConversationStore(ABC):
 
     @abstractmethod
     async def _save_locked(self, memory_id: str, messages: List[Message]) -> None:
-        """实际写盘（调用方已持有该会话的写锁）"""
+        """实际写盘（调用方已持有该会话的写锁；旧契约，无条件写）"""
 
     @abstractmethod
     async def clear(self, memory_id: str) -> None:
@@ -161,33 +220,106 @@ class ConversationStore(ABC):
     async def close(self) -> None:
         """释放资源"""
 
-    async def save(self, memory_id: str, messages: List[Message]) -> None:
-        """覆盖式保存会话消息（截断到 max_messages）"""
-        async with self._write_lock(memory_id):
-            await self._save_locked(memory_id, self._trim(list(messages)))
+    async def load_with_revision(
+        self, memory_id: str, limit: int = 20
+    ) -> Tuple[List[Message], int]:
+        """读取会话最近 limit 条消息及其 revision（默认实现无版本，返回 0）。"""
+        return await self.load(memory_id, limit=limit), 0
 
-    async def append(self, memory_id: str, message: Message) -> None:
-        """追加一条消息（读改写整体持锁，不被并发请求打断）"""
+    async def _write_cas(
+        self, memory_id: str, messages: List[Message], expected_revision: int
+    ) -> bool:
+        """条件写入：仅当当前 revision == expected_revision 时写入并返回 True。
+
+        默认实现退化为无条件写（无 CAS 能力的存储）；Mongo / InMemory / File
+        覆写为真正的比较写入。
+        """
+        await self._save_locked(memory_id, messages)
+        return True
+
+    async def save(self, memory_id: str, messages: List[Message]) -> SaveResult:
+        """保存会话消息（按 message_id 合并、分配序号、截断到 max_messages）。
+
+        返回 :class:`SaveResult` 告知调用方本次消息是否已持久化。
+        """
         async with self._write_lock(memory_id):
-            current = await self.load(memory_id, limit=10_000)
-            await self._save_locked(memory_id, self._trim(current + [message]))
+            return await self._save_with_cas(memory_id, list(messages))
+
+    async def append(self, memory_id: str, message: Message) -> SaveResult:
+        """追加一条消息（同 message_id 幂等：已在库里则不重复写）。"""
+        return await self.save(memory_id, [message])
+
+    async def _save_with_cas(
+        self, memory_id: str, messages: List[Message]
+    ) -> SaveResult:
+        last_revision = 0
+        for _attempt in range(self._CAS_MAX_ATTEMPTS):
+            current, revision = await self.load_with_revision(
+                memory_id, limit=10_000
+            )
+            last_revision = revision
+            merged = _merge_messages(messages, current)
+            if _same_identity(merged, current):
+                # 重放：库里已有完全相同的消息身份序列 → 不写入、revision 不变
+                return SaveResult(persisted=True, revision=revision)
+            merged = self._trim(_assign_sequences(merged))
+            if await self._write_cas(memory_id, merged, revision):
+                return SaveResult(persisted=True, revision=revision + 1)
+        if self._raise_on_conflict:
+            raise ConcurrentWriteConflict(
+                f"会话 {memory_id} 并发写冲突（重试 {self._CAS_MAX_ATTEMPTS} 次耗尽）"
+            )
+        logger.warning(
+            "会话 %s 并发写冲突，本次消息未持久化（重试 %s 次耗尽）",
+            memory_id,
+            self._CAS_MAX_ATTEMPTS,
+        )
+        return SaveResult(
+            persisted=False,
+            revision=last_revision,
+            conflict=True,
+            reason="concurrent_write_conflict",
+        )
 
 
 class InMemoryConversationStore(ConversationStore):
-    """内存实现（测试用）"""
+    """内存实现（测试用），带 revision / CAS 语义。"""
 
     def __init__(self, max_messages: int = 200) -> None:
         super().__init__(max_messages)
-        self._data: Dict[str, List[Message]] = {}
+        self._data: Dict[str, Tuple[List[Message], int]] = {}
         self._lock = threading.Lock()
 
-    async def load(self, memory_id: str, limit: int = 20) -> List[Message]:
+    async def load_with_revision(
+        self, memory_id: str, limit: int = 20
+    ) -> Tuple[List[Message], int]:
         with self._lock:
-            return list(self._data.get(memory_id, []))[-limit:]
+            entry = self._data.get(memory_id)
+            if entry is None:
+                return [], 0
+            messages, revision = entry
+            return list(messages)[-limit:], revision
+
+    async def load(self, memory_id: str, limit: int = 20) -> List[Message]:
+        messages, _ = await self.load_with_revision(memory_id, limit=limit)
+        return messages
+
+    async def _write_cas(
+        self, memory_id: str, messages: List[Message], expected_revision: int
+    ) -> bool:
+        with self._lock:
+            entry = self._data.get(memory_id)
+            current_revision = entry[1] if entry else 0
+            if current_revision != expected_revision:
+                return False
+            self._data[memory_id] = (list(messages), current_revision + 1)
+            return True
 
     async def _save_locked(self, memory_id: str, messages: List[Message]) -> None:
         with self._lock:
-            self._data[memory_id] = list(messages)
+            entry = self._data.get(memory_id)
+            current_revision = entry[1] if entry else 0
+            self._data[memory_id] = (list(messages), current_revision + 1)
 
     async def clear(self, memory_id: str) -> None:
         with self._lock:
@@ -205,15 +337,15 @@ class MongoConversationStore(ConversationStore):
         "新会话/空历史"。production 组合根必须 strict 且**不包** Resilient
         降级（本地文件不是多副本共享会话的合法故障转移目标）。
 
-    并发写保护（CAS）：
-        文档带 ``version`` 字段，save 用条件更新（匹配版本才写）。
-        版本不匹配 = 另一个实例刚写过 → 重读它的内容、与本实例合并
-        （按消息签名去重），再以新版本重试，最多 3 次；耗尽后
-        strict 抛 ``ConcurrentWriteConflict``，非 strict 留痕放弃本次写入
-        （放弃而不是覆盖 —— 覆盖会丢对方刚写的消息）。
+    并发写保护（CAS，B4 修订）：
+        文档带 ``version`` 字段，写用条件更新（``{"memoryId": key,
+        "version": expected}`` 匹配才写，成功后 ``version + 1``）。
+        版本不匹配 = 另一个实例刚写过 → 由基类重读它的内容、按
+        ``message_id`` 合并后以新版本重试，最多 3 次；耗尽后 strict 抛
+        ``ConcurrentWriteConflict``，非 strict 返回
+        ``SaveResult(persisted=False, conflict=True)``（放弃而不是覆盖 ——
+        覆盖会丢对方刚写的消息）。
     """
-
-    _CAS_MAX_ATTEMPTS = 3
 
     def __init__(
         self,
@@ -229,9 +361,8 @@ class MongoConversationStore(ConversationStore):
         self._database = database
         self._collection = collection
         self._strict = bool(strict)
+        self._raise_on_conflict = self._strict
         self._client = None
-        # 本实例已知的文档版本（CAS 期望值）；None = 未读过，写前先查
-        self._versions: Dict[str, int] = {}
 
     def _db(self):
         if self._client is None:
@@ -243,7 +374,7 @@ class MongoConversationStore(ConversationStore):
     def _client_uri(self) -> str:
         return self._uri
 
-    def _fail(self, action: str, memory_id: str, exc: Exception) -> Exception:
+    def _fail(self, action: str, memory_id: str, exc: Exception) -> Optional[Exception]:
         """把底层异常翻译成分类异常（strict 抛出；非 strict 仅留痕）。"""
         wrapped = RepositoryUnavailable(f"会话存储不可用（{action}）: {exc}")
         if self._strict:
@@ -260,90 +391,99 @@ class MongoConversationStore(ConversationStore):
         except Exception as exc:
             raise RepositoryUnavailable(f"会话存储不可用（ping）: {exc}") from exc
 
-    async def load(self, memory_id: str, limit: int = 20) -> List[Message]:
+    async def load_with_revision(
+        self, memory_id: str, limit: int = 20
+    ) -> Tuple[List[Message], int]:
+        key = str(memory_id)
         try:
             doc = await get_bounded_io().run(
-                self._db().find_one, {"memoryId": str(memory_id)}
+                self._db().find_one, {"memoryId": key}
             )
         except Exception as exc:
             failure = self._fail("读取", memory_id, exc)
             if failure is not None:
                 raise failure from exc
-            return []
+            return [], 0
         if not doc:
-            return []
+            return [], 0
         try:
             raw = json.loads(doc.get("content") or "[]")
         except json.JSONDecodeError:
             logger.warning("会话 %s 的 content 不是合法 JSON，按空历史处理", memory_id)
-            return []
+            return [], 0
         version = int(doc.get("version") or 0)
-        self._versions[str(memory_id)] = version
-        return _decode_messages(raw, str(memory_id))[-limit:]
+        return _decode_messages(raw, key)[-limit:], version
+
+    async def load(self, memory_id: str, limit: int = 20) -> List[Message]:
+        messages, _ = await self.load_with_revision(memory_id, limit=limit)
+        return messages
+
+    async def _write_cas(
+        self, memory_id: str, messages: List[Message], expected_revision: int
+    ) -> bool:
+        key = str(memory_id)
+        payload = json.dumps(
+            [m.to_dict() for m in messages], ensure_ascii=False, default=str
+        )
+        try:
+            return await get_bounded_io().run(
+                self._write_cas_sync, key, payload, expected_revision
+            )
+        except Exception as exc:
+            failure = self._fail("写入", memory_id, exc)
+            if failure is not None:
+                raise failure from exc
+            return False
+
+    def _write_cas_sync(self, key: str, payload: str, expected: int) -> bool:
+        """条件更新（同步，调用方在线程里跑）。
+
+        ``expected > 0``：直接带版本条件更新；不匹配即冲突。
+        ``expected == 0``：文档可能尚不存在（首写）—— 先试 version=0
+        条件更新，未命中再确认文档确实不存在才 upsert 首写；若文档已存在
+        说明是并发首写冲突，返回 False 让基类重读合并。
+        """
+        collection = self._db()
+        if expected > 0:
+            result = collection.update_one(
+                {"memoryId": key, "version": expected},
+                {"$set": {"content": payload}, "$inc": {"version": 1}},
+            )
+            return result.matched_count == 1
+        result = collection.update_one(
+            {"memoryId": key, "version": 0},
+            {"$set": {"content": payload}, "$inc": {"version": 1}},
+        )
+        if result.matched_count == 1:
+            return True
+        if collection.find_one({"memoryId": key}, {"version": 1}) is not None:
+            return False
+        inserted = collection.update_one(
+            {"memoryId": key},
+            {"$set": {"content": payload}, "$setOnInsert": {"version": 1}},
+            upsert=True,
+        )
+        return inserted.matched_count == 1 or inserted.upserted_id is not None
 
     async def _save_locked(self, memory_id: str, messages: List[Message]) -> None:
-        payload = json.dumps([m.to_dict() for m in messages], ensure_ascii=False, default=str)
+        """无条件覆盖写（保留旧抽象契约；CAS 路径走 ``_write_cas``）。"""
         key = str(memory_id)
+        payload = json.dumps(
+            [m.to_dict() for m in messages], ensure_ascii=False, default=str
+        )
         try:
-            await get_bounded_io().run(
-                self._save_with_cas, key, payload, messages
-            )
-        except ConcurrentWriteConflict as exc:
-            if self._strict:
-                raise
-            # 非 strict：留痕即可（旧行为兼容），但绝不能悄悄用旧快照覆盖
-            logger.warning("会话 %s 并发写冲突放弃本次写入：%s", key, exc)
+            await get_bounded_io().run(self._save_unconditional, key, payload)
         except Exception as exc:
             failure = self._fail("写入", memory_id, exc)
             if failure is not None:
                 raise failure from exc
             logger.warning("会话 %s 写入失败：%s", key, exc)
 
-    def _save_with_cas(self, key: str, payload: str, messages: List[Message]) -> None:
-        """条件更新 + 冲突合并重试（同步，调用方在线程里跑）。"""
-        collection = self._db()
-        for _attempt in range(self._CAS_MAX_ATTEMPTS):
-            expected = self._versions.get(key)
-            if expected is None:
-                # 本实例没读过 → 先摸一次当前版本（不存在按 0 处理）
-                doc = collection.find_one({"memoryId": key}, {"version": 1})
-                expected = int((doc or {}).get("version") or 0)
-                self._versions[key] = expected
-            result = collection.update_one(
-                {"memoryId": key, "version": expected},
-                {"$set": {"content": payload}, "$inc": {"version": 1}},
-            )
-            if result.matched_count == 1:
-                self._versions[key] = expected + 1
-                return
-            # 版本不匹配：另一实例刚写过 → 重读合并后再试
-            doc = collection.find_one({"memoryId": key})
-            if not doc:
-                # 文档刚被删除 → 退化为首写（版本从 1 起）
-                insert = collection.update_one(
-                    {"memoryId": key},
-                    {"$set": {"content": payload}, "$setOnInsert": {"version": 1}},
-                    upsert=True,
-                )
-                if insert.matched_count == 1 or insert.upserted_id is not None:
-                    self._versions[key] = 1
-                    return
-                continue
-            try:
-                their_raw = json.loads(doc.get("content") or "[]")
-            except json.JSONDecodeError:
-                their_raw = []
-            their_messages = [
-                m for m in (Message.from_dict_safe(item) for item in their_raw) if m
-            ]
-            merged = _merge_messages(messages, their_messages)
-            merged = self._trim(merged)
-            payload = json.dumps(
-                [m.to_dict() for m in merged], ensure_ascii=False, default=str
-            )
-            self._versions[key] = int(doc.get("version") or 0)
-        raise ConcurrentWriteConflict(
-            f"会话 {key} 并发写冲突（重试 {self._CAS_MAX_ATTEMPTS} 次耗尽）"
+    def _save_unconditional(self, key: str, payload: str) -> None:
+        self._db().update_one(
+            {"memoryId": key},
+            {"$set": {"content": payload}, "$setOnInsert": {"version": 1}},
+            upsert=True,
         )
 
     async def clear(self, memory_id: str) -> None:
@@ -351,7 +491,6 @@ class MongoConversationStore(ConversationStore):
             await get_bounded_io().run(
                 self._db().delete_one, {"memoryId": str(memory_id)}
             )
-            self._versions.pop(str(memory_id), None)
         except Exception as exc:
             failure = self._fail("清空", memory_id, exc)
             if failure is not None:
@@ -365,7 +504,11 @@ class MongoConversationStore(ConversationStore):
 
 
 class FileConversationStore(ConversationStore):
-    """文件实现（Mongo 不可用时的降级）"""
+    """文件实现（Mongo 不可用时的降级），带 revision / CAS 语义。
+
+    文档格式：``{"revision": n, "messages": [...]}``；读取兼容旧格式
+    （纯消息列表，revision 按 0 处理）。
+    """
 
     def __init__(self, directory: str, max_messages: int = 200) -> None:
         super().__init__(max_messages)
@@ -377,26 +520,61 @@ class FileConversationStore(ConversationStore):
         safe = "".join(ch for ch in str(memory_id) if ch.isalnum() or ch in "-_")
         return self._dir / f"{safe or 'default'}.json"
 
-    async def load(self, memory_id: str, limit: int = 20) -> List[Message]:
-        path = self._path(memory_id)
+    def _read_doc(self, path: Path, memory_id: str) -> Tuple[List[Message], int]:
         if not path.exists():
-            return []
+            return [], 0
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-            return _decode_messages(raw, memory_id)[-limit:]
         except Exception:
-            return []
+            return [], 0
+        if isinstance(raw, dict):
+            try:
+                revision = int(raw.get("revision") or 0)
+            except (TypeError, ValueError):
+                revision = 0
+            return _decode_messages(raw.get("messages"), memory_id), revision
+        # 旧格式：纯消息列表（无 revision 字段）
+        return _decode_messages(raw, memory_id), 0
+
+    def _write_doc(self, path: Path, messages: List[Message], revision: int) -> None:
+        payload = json.dumps(
+            {"revision": revision, "messages": [m.to_dict() for m in messages]},
+            ensure_ascii=False,
+            default=str,
+        )
+        # 先写临时文件再原子替换：进程崩溃不会留下写坏的 JSON
+        tmp_path = path.with_suffix(".json.tmp")
+        tmp_path.write_text(payload, encoding="utf-8")
+        os.replace(tmp_path, path)
+
+    async def load_with_revision(
+        self, memory_id: str, limit: int = 20
+    ) -> Tuple[List[Message], int]:
+        path = self._path(memory_id)
+        with self._lock:
+            messages, revision = self._read_doc(path, memory_id)
+        return messages[-limit:], revision
+
+    async def load(self, memory_id: str, limit: int = 20) -> List[Message]:
+        messages, _ = await self.load_with_revision(memory_id, limit=limit)
+        return messages
+
+    async def _write_cas(
+        self, memory_id: str, messages: List[Message], expected_revision: int
+    ) -> bool:
+        path = self._path(memory_id)
+        with self._lock:
+            _, current_revision = self._read_doc(path, memory_id)
+            if current_revision != expected_revision:
+                return False
+            self._write_doc(path, messages, current_revision + 1)
+            return True
 
     async def _save_locked(self, memory_id: str, messages: List[Message]) -> None:
         path = self._path(memory_id)
-        payload = json.dumps(
-            [m.to_dict() for m in messages], ensure_ascii=False, default=str
-        )
         with self._lock:
-            # 先写临时文件再原子替换：进程崩溃不会留下写坏的 JSON
-            tmp_path = path.with_suffix(".json.tmp")
-            tmp_path.write_text(payload, encoding="utf-8")
-            os.replace(tmp_path, path)
+            _, current_revision = self._read_doc(path, memory_id)
+            self._write_doc(path, messages, current_revision + 1)
 
     async def clear(self, memory_id: str) -> None:
         path = self._path(memory_id)
@@ -462,16 +640,21 @@ class ResilientConversationStore(ConversationStore):
     async def load(self, memory_id: str, limit: int = 20) -> List[Message]:
         return await self._call("load", memory_id, limit)
 
-    async def save(self, memory_id: str, messages: List[Message]) -> None:
-        await self._call("save", memory_id, messages)
+    async def load_with_revision(
+        self, memory_id: str, limit: int = 20
+    ) -> Tuple[List[Message], int]:
+        return await self._call("load_with_revision", memory_id, limit)
+
+    async def save(self, memory_id: str, messages: List[Message]) -> SaveResult:
+        return await self._call("save", memory_id, messages)
 
     async def _save_locked(self, memory_id: str, messages: List[Message]) -> None:
         # Resilient 覆写了 save/append（写锁由下游实现持有），
         # 本方法仅为满足抽象契约；万一被直接调用则走降级委托
         await self._call("save", memory_id, messages)
 
-    async def append(self, memory_id: str, message: Message) -> None:
-        await self._call("append", memory_id, message)
+    async def append(self, memory_id: str, message: Message) -> SaveResult:
+        return await self._call("append", memory_id, message)
 
     async def clear(self, memory_id: str) -> None:
         await self._call("clear", memory_id)

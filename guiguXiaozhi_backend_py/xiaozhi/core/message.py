@@ -31,6 +31,16 @@ class MessageType(str, Enum):
     TOOL_RESULT = "tool_result"
 
 
+def _coerce_sequence(value: Any) -> Optional[int]:
+    """容错解析持久化序号：脏值（非整数）按未分配处理，绝不让整条消息加载失败。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 @dataclass
 class ToolCall:
     """模型发起的一次工具调用"""
@@ -65,6 +75,13 @@ class Message:
     tool_name: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
     timestamp: datetime = field(default_factory=datetime.now)
+    # ---- B4：消息身份与顺序（Phase 2）----
+    # run_id / turn_id 标识消息所属的 Run 与 Turn（同一 Run 的落库消息共享
+    # turn_id）；sequence 是同一会话内单调递增的持久化序号，由存储层在写入时
+    # 分配（写入前为 None）。三者均为可选，旧文档反序列化时缺省为 None。
+    run_id: Optional[str] = None
+    turn_id: Optional[str] = None
+    sequence: Optional[int] = None
 
     # ---------- 构造快捷方法 ----------
 
@@ -144,6 +161,9 @@ class Message:
             "tool_name": self.tool_name,
             "metadata": self.metadata,
             "timestamp": self.timestamp.isoformat(),
+            "run_id": self.run_id,
+            "turn_id": self.turn_id,
+            "sequence": self.sequence,
         }
 
     def to_json(self) -> str:
@@ -164,6 +184,9 @@ class Message:
             timestamp=datetime.fromisoformat(data["timestamp"])
             if data.get("timestamp")
             else datetime.now(),
+            run_id=data.get("run_id"),
+            turn_id=data.get("turn_id"),
+            sequence=_coerce_sequence(data.get("sequence")),
         )
 
     @classmethod
@@ -202,6 +225,9 @@ class Message:
                 tool_name=data.get("tool_name"),
                 metadata=dict(data.get("metadata") or {}),
                 timestamp=timestamp,
+                run_id=data.get("run_id"),
+                turn_id=data.get("turn_id"),
+                sequence=_coerce_sequence(data.get("sequence")),
             )
         except (ValueError, TypeError, KeyError):
             return None

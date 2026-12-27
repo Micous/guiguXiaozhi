@@ -66,6 +66,11 @@ DEFAULT_COUNTERS = (
     "tool_unknown_total",
     # B3-3：工具已执行但执行后审计写入失败（副作用已发生，须对账）
     "audit_after_failed_total",
+    # B4：本次会话消息未持久化（CAS 冲突放弃写入 / 存储异常）的次数。
+    # 非零表示"模型已回答但记忆未保存"（memory 降级），不是业务写未知。
+    "memory_save_not_persisted_total",
+    # B4：读历史时发现未完成 Turn（只有 user 没有 assistant 等）的次数
+    "memory_incomplete_turn_total",
 )
 
 
