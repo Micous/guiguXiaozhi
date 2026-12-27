@@ -133,7 +133,7 @@ def test_book_tool_result_hides_full_id_card():
     """端到端最小复现：预约成功后工具返回给模型的文本不含完整身份证号。"""
     import asyncio
 
-    from tests.unit.test_appointment_tools import await_call, make_tool
+    from tests.unit.test_appointment_tools import FUTURE_DATE, await_call, make_tool
 
     tool, _repo, _slot = make_tool()
     result = await_call(
@@ -142,7 +142,7 @@ def test_book_tool_result_hides_full_id_card():
             "username": "张三",
             "id_card": ID_CARD,
             "department": "神经内科",
-            "date": "2026-11-20",
+            "date": FUTURE_DATE,
             "time": "上午",
             "doctor_name": "王笠",
         },

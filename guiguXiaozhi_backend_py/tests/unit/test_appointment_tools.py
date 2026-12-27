@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from datetime import date, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,6 +25,8 @@ from xiaozhi.tools.appointment_tools import (  # noqa: E402
 )
 
 VALID_ID = "110101199005054322"
+# 动态未来日期：生产校验会拒绝过去日期，写死日期会随时间推移过期
+FUTURE_DATE = (date.today() + timedelta(days=14)).isoformat()
 
 
 class FakeDoctorService:
@@ -132,7 +135,7 @@ def test_normal_booking_succeeds():
             "username": "张三",
             "id_card": VALID_ID,
             "department": "神经内科",
-            "date": "2026-11-20",
+            "date": FUTURE_DATE,
             "time": "上午",
             "doctor_name": "王笠",
         },
@@ -155,7 +158,7 @@ def test_doctor_name_in_username_is_rejected():
             "username": "王笠",
             "id_card": VALID_ID,
             "department": "神经内科",
-            "date": "2026-11-20",
+            "date": FUTURE_DATE,
             "time": "上午",
         },
     )
@@ -174,7 +177,7 @@ def test_patient_name_same_as_doctor_is_allowed_when_doctor_given():
             "username": "王笠",
             "id_card": VALID_ID,
             "department": "神经内科",
-            "date": "2026-11-20",
+            "date": FUTURE_DATE,
             "time": "上午",
             "doctor_name": "崔丽英",
         },
@@ -192,7 +195,7 @@ def test_no_slot_returns_failure_not_success():
             "username": "张三",
             "id_card": VALID_ID,
             "department": "神经内科",
-            "date": "2026-11-20",
+            "date": FUTURE_DATE,
             "time": "上午",
         },
     )
@@ -209,7 +212,7 @@ def test_invalid_id_card_is_rejected_before_write():
             "username": "张三",
             "id_card": "123456789012345678",  # 校验位不对
             "department": "神经内科",
-            "date": "2026-11-20",
+            "date": FUTURE_DATE,
             "time": "上午",
         },
     )
@@ -227,7 +230,7 @@ def test_chinese_argument_keys_are_normalized():
             "患者姓名": "张三",
             "身份证号": VALID_ID,
             "预约科室": "神经内科",
-            "预约日期": "2026-11-20",
+            "预约日期": FUTURE_DATE,
             "预约时段": "上午",
             "预约医生": "王笠",
         },
@@ -300,7 +303,7 @@ def _slot_tool(available=True):
 def test_slot_query_missing_time_asks_user_not_fake_no_slots():
     """模型漏传时段 → 让模型去问用户，绝不能包装成『没有号源』"""
     tool, slot = _slot_tool()
-    result = await_call(tool, {"department": "神经内科", "date": "2026-11-20"})
+    result = await_call(tool, {"department": "神经内科", "date": FUTURE_DATE})
     assert not result.success
     assert result.error_type == "ValidationError"
     assert "上午" in result.content and "下午" in result.content
@@ -311,7 +314,7 @@ def test_slot_query_nonexistent_department_is_validation_error():
     """「内科」不存在 → 明确说『本院没有该科室』，而不是『没有号源』"""
     tool, slot = _slot_tool()
     result = await_call(
-        tool, {"department": "内科", "date": "2026-11-20", "time": "上午"}
+        tool, {"department": "内科", "date": FUTURE_DATE, "time": "上午"}
     )
     assert not result.success
     assert result.error_type == "ValidationError"
@@ -331,7 +334,7 @@ def test_slot_query_unavailable_relays_real_reason():
     """真没号源时如实转述原因（号源已满），不再套"暂时没有可预约的号源"前缀"""
     tool, _slot = _slot_tool(available=False)
     result = await_call(
-        tool, {"department": "神经内科", "date": "2026-11-20", "time": "上午"}
+        tool, {"department": "神经内科", "date": FUTURE_DATE, "time": "上午"}
     )
     assert result.success
     assert "暂时没有可预约的号源" not in result.content
@@ -341,7 +344,7 @@ def test_slot_query_unavailable_relays_real_reason():
 def test_slot_query_available_returns_message():
     tool, _slot = _slot_tool()
     result = await_call(
-        tool, {"department": "神经内科", "date": "2026-11-20", "time": "上午"}
+        tool, {"department": "神经内科", "date": FUTURE_DATE, "time": "上午"}
     )
     assert result.success
     assert "有号源" in result.content

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import sys
+from datetime import date, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,6 +25,10 @@ from xiaozhi.service.slot_service import SlotAvailability  # noqa: E402
 from xiaozhi.tools.appointment_tools import BookAppointmentTool  # noqa: E402
 
 VALID_ID = "610121199401032831"
+# 动态未来日期：生产校验会拒绝过去日期，写死日期会随时间推移过期
+REQUEST_DATE = date.today() + timedelta(days=7)
+ALT_DATE = REQUEST_DATE + timedelta(days=2)
+ALT_DATE_LATER = REQUEST_DATE + timedelta(days=3)
 
 
 class FakeSlotService:
@@ -69,19 +74,19 @@ ARGS = {
     "username": "王新勃",
     "id_card": VALID_ID,
     "department": "呼吸内科",
-    "date": "2026-11-14",
+    "date": REQUEST_DATE.isoformat(),
     "time": "下午",
 }
 
 
 def test_no_slot_blocks_before_approval():
     """没号的时段 → 不生成 PENDING（不弹确认窗），并给出替代时段。"""
-    tool = make_tool(FakeSlotService({("2026-11-16", "下午"): True}))
+    tool = make_tool(FakeSlotService({(ALT_DATE.isoformat(), "下午"): True}))
     error = tool.prevalidate_args(dict(ARGS))
     assert error, "没有号源时必须拦下来"
     assert "暂无出诊安排" in error
     # 替代建议要具体到"哪天哪个时段"，否则用户还是不知道该约哪天
-    assert "2026-11-16 下午" in error
+    assert f"{ALT_DATE.isoformat()} 下午" in error
 
 
 def test_precheck_never_reserves_slot():
@@ -92,7 +97,7 @@ def test_precheck_never_reserves_slot():
 
 def test_available_slot_passes_through():
     """有号 → 放行，交给正常审批流程。"""
-    tool = make_tool(FakeSlotService({("2026-11-14", "下午"): True}))
+    tool = make_tool(FakeSlotService({(REQUEST_DATE.isoformat(), "下午"): True}))
     assert tool.prevalidate_args(dict(ARGS)) == ""
 
 
@@ -113,12 +118,17 @@ def test_incomplete_args_pass_through():
 def test_suggest_alternatives_lists_nearest_slots():
     """替代建议：按天递推，取最近的可约时段。"""
     service = make_tool(
-        FakeSlotService({("2026-11-16", "上午"): True, ("2026-11-17", "下午"): True})
+        FakeSlotService(
+            {
+                (ALT_DATE.isoformat(), "上午"): True,
+                (ALT_DATE_LATER.isoformat(), "下午"): True,
+            }
+        )
     )._service
     tips = service.suggest_alternatives(
-        department="呼吸内科", date="2026-11-14", time="下午"
+        department="呼吸内科", date=REQUEST_DATE.isoformat(), time="下午"
     )
-    assert tips[0][0] == "2026-11-16"
+    assert tips[0][0] == ALT_DATE.isoformat()
     assert len(tips) == 2
 
 
@@ -127,22 +137,22 @@ def test_suggest_alternatives_prefers_requested_slot():
     service = make_tool(
         FakeSlotService(
             {
-                ("2026-11-16", "上午"): True,
-                ("2026-11-16", "下午"): True,
+                (ALT_DATE.isoformat(), "上午"): True,
+                (ALT_DATE.isoformat(), "下午"): True,
             }
         )
     )._service
     tips = service.suggest_alternatives(
-        department="呼吸内科", date="2026-11-14", time="下午", limit=1
+        department="呼吸内科", date=REQUEST_DATE.isoformat(), time="下午", limit=1
     )
-    assert tips == [("2026-11-16", "下午")]
+    assert tips == [(ALT_DATE.isoformat(), "下午")]
 
 
 def test_suggest_alternatives_degrades_silently():
     """建议查询失败就返回空（调用方降级为通用提示），绝不抛。"""
     service = make_tool(FakeSlotService(raise_on_check=True))._service
     assert service.suggest_alternatives(
-        department="呼吸内科", date="2026-11-14", time="下午"
+        department="呼吸内科", date=REQUEST_DATE.isoformat(), time="下午"
     ) == []
     assert service.suggest_alternatives(
         department="呼吸内科", date="不是日期", time="下午"

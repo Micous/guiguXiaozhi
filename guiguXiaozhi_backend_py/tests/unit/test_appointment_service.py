@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
+from datetime import date, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -38,6 +39,8 @@ from xiaozhi.service.appointment_service import (  # noqa: E402
 from xiaozhi.service.slot_service import SlotAvailability  # noqa: E402
 
 VALID_ID = "110101199005054322"
+# 动态未来日期：生产校验会拒绝过去日期，写死日期会随时间推移过期
+FUTURE_DATE = (date.today() + timedelta(days=14)).isoformat()
 
 
 # ============================================================
@@ -62,7 +65,7 @@ def make_appointment(**overrides) -> Appointment:
         username="张三",
         id_card=VALID_ID,
         department="神经内科",
-        date="2026-11-20",
+        date=FUTURE_DATE,
         time="上午",
         doctor_name="王笠",
     )
@@ -83,7 +86,7 @@ def test_book_success_creates_confirmed_record():
     service = make_service(repo)
     result = service.book(
         username="张三", id_card=VALID_ID,
-        department="神经内科", date="2026-11-20", time="上午", doctor_name="王笠",
+        department="神经内科", date=FUTURE_DATE, time="上午", doctor_name="王笠",
     )
     assert result.outcome == BookingOutcome.CREATED
     assert result.appointment.id is not None
@@ -97,7 +100,7 @@ def test_book_without_doctor_picks_first_on_duty():
     service = make_service(repo, FakeSlotService(doctors=("王笠", "崔丽英")))
     result = service.book(
         username="张三", id_card=VALID_ID,
-        department="神经内科", date="2026-11-20", time="上午",
+        department="神经内科", date=FUTURE_DATE, time="上午",
     )
     assert result.outcome == BookingOutcome.CREATED
     assert result.appointment.doctor_name == "王笠"
@@ -109,7 +112,7 @@ def test_book_no_slot_does_not_write():
     service = make_service(repo, FakeSlotService(available=False))
     result = service.book(
         username="张三", id_card=VALID_ID,
-        department="神经内科", date="2026-11-20", time="上午",
+        department="神经内科", date=FUTURE_DATE, time="上午",
     )
     assert result.outcome == BookingOutcome.NO_SLOT
     assert repo.list_all() == []
@@ -121,12 +124,12 @@ def test_book_duplicate_returns_existing_not_error():
     service = make_service(repo)
     first = service.book(
         username="张三", id_card=VALID_ID,
-        department="神经内科", date="2026-11-20", time="上午",
+        department="神经内科", date=FUTURE_DATE, time="上午",
     )
     assert first.outcome == BookingOutcome.CREATED
     second = service.book(
         username="张三", id_card=VALID_ID,
-        department="神经内科", date="2026-11-20", time="上午",
+        department="神经内科", date=FUTURE_DATE, time="上午",
     )
     assert second.outcome == BookingOutcome.ALREADY_EXISTS
     assert second.appointment.id == first.appointment.id
@@ -139,15 +142,15 @@ def test_book_after_cancel_allows_rebooking():
     service = make_service(repo)
     first = service.book(
         username="张三", id_card=VALID_ID,
-        department="神经内科", date="2026-11-20", time="上午",
+        department="神经内科", date=FUTURE_DATE, time="上午",
     )
     service.cancel(
         username="张三", id_card=VALID_ID,
-        department="神经内科", date="2026-11-20", time="上午",
+        department="神经内科", date=FUTURE_DATE, time="上午",
     )
     rebook = service.book(
         username="张三", id_card=VALID_ID,
-        department="神经内科", date="2026-11-20", time="上午",
+        department="神经内科", date=FUTURE_DATE, time="上午",
     )
     assert rebook.outcome == BookingOutcome.CREATED
     assert rebook.appointment.id != first.appointment.id
@@ -178,7 +181,7 @@ def test_concurrent_duplicate_bookings_only_one_row():
     def worker():
         result = service.book(
             username="张三", id_card=VALID_ID,
-            department="神经内科", date="2026-11-20", time="上午",
+            department="神经内科", date=FUTURE_DATE, time="上午",
         )
         with lock:
             outcomes.append(result.outcome)
@@ -246,7 +249,7 @@ def test_book_repository_unavailable_is_classified():
     )
     result = service.book(
         username="张三", id_card=VALID_ID,
-        department="神经内科", date="2026-11-20", time="上午",
+        department="神经内科", date=FUTURE_DATE, time="上午",
     )
     assert result.outcome == BookingOutcome.REPOSITORY_UNAVAILABLE
     assert "不可用" in result.message
@@ -257,7 +260,7 @@ def test_book_unique_conflict_maps_to_already_exists():
     service = make_service(ExplodingRepository(UniqueConflict("唯一约束冲突")))
     result = service.book(
         username="张三", id_card=VALID_ID,
-        department="神经内科", date="2026-11-20", time="上午",
+        department="神经内科", date=FUTURE_DATE, time="上午",
     )
     assert result.outcome == BookingOutcome.ALREADY_EXISTS
 
@@ -266,7 +269,7 @@ def test_book_generic_repo_error_maps_to_failed():
     service = make_service(ExplodingRepository(NotFound("意外")))
     result = service.book(
         username="张三", id_card=VALID_ID,
-        department="神经内科", date="2026-11-20", time="上午",
+        department="神经内科", date=FUTURE_DATE, time="上午",
     )
     assert result.outcome == BookingOutcome.FAILED
 
@@ -277,7 +280,7 @@ def test_book_requires_slot_service():
     with pytest.raises(RuntimeError, match="slot_service"):
         service.book(
             username="张三", id_card=VALID_ID,
-            department="神经内科", date="2026-11-20", time="上午",
+            department="神经内科", date=FUTURE_DATE, time="上午",
         )
 
 
@@ -291,13 +294,13 @@ def test_cancel_is_state_transition_not_delete():
     service = make_service(repo)
     created = service.book(
         username="张三", id_card=VALID_ID,
-        department="神经内科", date="2026-11-20", time="上午",
+        department="神经内科", date=FUTURE_DATE, time="上午",
     )
     # InMemory 实现返回内部同一对象引用，先快照 cancel 前的版本号
     version_before = created.appointment.version
     result = service.cancel(
         username="张三", id_card=VALID_ID,
-        department="神经内科", date="2026-11-20", time="上午",
+        department="神经内科", date=FUTURE_DATE, time="上午",
     )
     assert result.outcome == BookingOutcome.CREATED
     assert result.appointment.id == created.appointment.id
@@ -313,7 +316,7 @@ def test_cancel_nonexistent_returns_readable_failure():
     service = make_service(InMemoryAppointmentRepository())
     result = service.cancel(
         username="李四", id_card=VALID_ID,
-        department="神经内科", date="2026-11-20", time="上午",
+        department="神经内科", date=FUTURE_DATE, time="上午",
     )
     assert result.outcome == BookingOutcome.FAILED
     assert "未找到" in result.message
@@ -324,15 +327,15 @@ def test_cancel_twice_is_invalid_state():
     service = make_service(repo)
     service.book(
         username="张三", id_card=VALID_ID,
-        department="神经内科", date="2026-11-20", time="上午",
+        department="神经内科", date=FUTURE_DATE, time="上午",
     )
     service.cancel(
         username="张三", id_card=VALID_ID,
-        department="神经内科", date="2026-11-20", time="上午",
+        department="神经内科", date=FUTURE_DATE, time="上午",
     )
     again = service.cancel(
         username="张三", id_card=VALID_ID,
-        department="神经内科", date="2026-11-20", time="上午",
+        department="神经内科", date=FUTURE_DATE, time="上午",
     )
     assert again.outcome == BookingOutcome.FAILED
     assert "已取消" in again.message
@@ -344,7 +347,7 @@ def test_cancel_repository_unavailable_is_classified():
     )
     result = service.cancel(
         username="张三", id_card=VALID_ID,
-        department="神经内科", date="2026-11-20", time="上午",
+        department="神经内科", date=FUTURE_DATE, time="上午",
     )
     assert result.outcome == BookingOutcome.REPOSITORY_UNAVAILABLE
 
@@ -367,7 +370,7 @@ def test_tool_reports_repository_unavailable_honestly():
     book, _ = _book_tool_with(ExplodingRepository(RepositoryUnavailable("连接超时")))
     result = asyncio.run(book.call({
         "username": "张三", "id_card": VALID_ID,
-        "department": "神经内科", "date": "2026-11-20", "time": "上午",
+        "department": "神经内科", "date": FUTURE_DATE, "time": "上午",
     }))
     assert not result.success
     assert result.error_type == "RepositoryUnavailable"
@@ -383,7 +386,7 @@ def test_cancel_tool_success_and_duplicate_cancel():
     # 没有可取消的预约 → NotFound 文案
     miss = asyncio.run(cancel.call({
         "username": "张三", "id_card": VALID_ID,
-        "department": "神经内科", "date": "2026-11-20", "time": "上午",
+        "department": "神经内科", "date": FUTURE_DATE, "time": "上午",
     }))
     assert not miss.success
     assert miss.error_type == "NotFound"
