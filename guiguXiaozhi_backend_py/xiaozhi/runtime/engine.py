@@ -43,6 +43,7 @@ from xiaozhi.runtime.loop_controller import LoopController, LoopPorts
 from xiaozhi.runtime.model_runner import ModelRunner
 from xiaozhi.runtime.persister import ConversationPersister
 from xiaozhi.runtime.run_context import ExecutionBudget, RunContext
+from xiaozhi.runtime.run_finalizer import RunFinalizer
 from xiaozhi.runtime.tool_coordinator import ToolCoordinator
 from xiaozhi.runtime.stream_filter import trim_to_sentence as _trim_to_sentence
 from xiaozhi.security.medical_safety import assess_medical_safety
@@ -141,6 +142,13 @@ class AgentEngine(EnginePhases):
             tool_to_ollama=self._tool_to_ollama,
         )
 
+        # B3-4：收尾三阶段（Response Gate / 落库与画像抽取 / 指标与终态）
+        # 迁到 RunFinalizer。与 B2 协作者一致：实例不持有任何请求级状态；
+        # metrics / persister / conversation_store / profile_service /
+        # task_tracker 由委托壳按每次调用传入，不在构造期快照，保住构造后
+        # 替换依赖的既有装配与单测方式。
+        self._run_finalizer = RunFinalizer()
+
     async def run(
         self,
         memory_id: str,
@@ -171,7 +179,8 @@ class AgentEngine(EnginePhases):
         不吞异常、不改变对外事件序列。异常 / 取消路径只保证**持久化终态 +
         明确 outcome 指标**（B3-3），**不补发 AgentEndEvent**：finally 一旦
         yield，``aclose()`` 的 ``GeneratorExit`` 会抛 ``async generator ignored
-        GeneratorExit``。结构性的 ``RunFinalizer`` 抽取在语义定死后的 B3-4。
+        GeneratorExit``。结构性的 ``RunFinalizer`` 抽取已在 B3-4 完成（只平移
+        收尾三阶段，不改变异常 / 取消路径的收尾语义）。
         """
         # 先记录「请求进入前」的上下文，再让 get_trace_id() 可能新建 ID。
         # 顺序反了会把第一次生成的 trace_id 残留给下一个请求。

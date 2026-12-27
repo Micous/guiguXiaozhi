@@ -7,7 +7,9 @@
 B2：``_chat_turn`` → ``runtime/model_runner.py`` 的 ``ModelRunner``、
 ``_run_loop`` → ``runtime/loop_controller.py`` 的 ``LoopController``、
 ``_execute_tools`` → ``runtime/tool_coordinator.py`` 的 ``ToolCoordinator``；
-本文件只保留委托壳，其余阶段（收尾/落库/短路）仍按后续批次逐步迁移。
+B3-4：``_finalize_response_gate`` / ``_persist_and_extract`` / ``_finalize``
+→ ``runtime/run_finalizer.py`` 的 ``RunFinalizer``。
+本文件只保留委托壳，其余阶段（短路收尾）仍按后续批次逐步迁移。
 """
 
 from __future__ import annotations
@@ -21,7 +23,6 @@ if TYPE_CHECKING:  # 仅供类型标注，避免与 engine.py 循环导入
     from xiaozhi.runtime.engine import AgentEngineResultHolder
 
 from xiaozhi.core.event import (
-    AgentEndEvent,
     DegradedEvent,
     Event,
     RetrievalEvent,
@@ -32,7 +33,7 @@ from xiaozhi.core.event import (
 from xiaozhi.core.message import Message, ToolCall
 from xiaozhi.core.tool import ToolResult
 from xiaozhi.models.quality import booking_executed_in_history, corrective_prompt
-from xiaozhi.ops.bounded_io import run_sync_io, run_sync_io_protected
+from xiaozhi.ops.bounded_io import run_sync_io
 from xiaozhi.reliability.resilience import degraded_reply
 from xiaozhi.runtime.approval_execution import approved_operation_reply
 from xiaozhi.runtime.engine_helpers import _last_assistant_text
@@ -41,7 +42,7 @@ from xiaozhi.runtime.intent import GREETING_REPLY, should_inject_knowledge
 from xiaozhi.runtime.task_tracker import ToolStartStatus
 from xiaozhi.runtime.tool_cancellation import settle_cancelled_tool
 from xiaozhi.runtime.write_tools import WRITE_TOOL_NAMES
-from xiaozhi.runtime.response_gate import curate_final_reply, is_write_operation
+from xiaozhi.runtime.response_gate import is_write_operation
 from xiaozhi.runtime.state import TurnState
 from xiaozhi.runtime.appointment_guard import DepartmentGuardVerdict
 from xiaozhi.security.medical_safety import (
@@ -938,36 +939,18 @@ class EnginePhases:
         result: "AgentEngineResultHolder",
         trace_id: str,
     ) -> AsyncIterator[Event]:
-        """写操作请求收尾的确定性门控（Phase 4 / P0-05）。
+        """兼容委托壳：Response Gate 已迁到 ``RunFinalizer``（B3-4）。
 
-        纠正重试是"逼模型再说一次"（可能再漏），本阶段不看模型说什么，
-        只看**业务事实**（state.write_results）：本请求没有真实执行写操作，
-        最终回复里就绝不允许站着一句完成态承诺 —— 漏判的换皮句式在这里
-        被整段替换，而不是只追加免责声明（审计 P0-05 验收 5）。
-        审批短路轮不走这里（clean 文案本就是结构化结果）。
+        保留同名方法，``_run_body`` 与既有单测调用点零改动；``metrics``
+        按每次调用从 self 现取，协作者实例不持有任何请求级状态。
         """
-        if not state.write_operation or state.approval_required:
-            return
-        curated, reason = curate_final_reply(state, result.text)
-        if reason is None:
-            return
-        if curated == result.text:
-            # 文本已经是裁决结果（例：审批兜底执行时按 UNKNOWN 规则生成的
-            # 固定文案）—— 再下发一遍会让用户在界面上看到同一句两遍。
-            return
-        logger.warning(
-            "Response Gate 替换最终回复：trace=%s reason=%s", trace_id, reason
-        )
-        self.metrics.inc("response_gate_blocks")
-        result.text = curated
-        # 落库的最终回复同步替换 —— 被拦下的承诺文本绝不能进历史
-        # （教训：叙述/谎话进历史就是教模型照抄）
-        state.set_final_reply(curated)
-        yield TextResponseEvent(trace_id=trace_id, metadata={"delta": curated})
-        yield DegradedEvent(
+        async for _ev in self._run_finalizer.finalize_response_gate(
+            state=state,
+            result=result,
             trace_id=trace_id,
-            metadata={"component": "response_gate", "reason": reason},
-        )
+            metrics=self.metrics,
+        ):
+            yield _ev
 
     async def _persist_and_extract(
         self,
@@ -979,32 +962,23 @@ class EnginePhases:
         result: "AgentEngineResultHolder",
         trace_id: str,
     ) -> AsyncIterator[Event]:
-        """落库（失败不阻断，组装逻辑见 runtime/persister.py）+ 画像抽取钩子。"""
-        with trace_span("memory.write", trace_id=trace_id) as write_span:
-            try:
-                new_messages = self.persister.build(
-                    history,
-                    user_input,
-                    state,
-                    result.tool_calls,
-                    fallback_text=result.text,
-                )
-                await self.conversation_store.save(memory_id, new_messages)
-                # ---- 画像抽取（P2-M6，fire-and-forget）----
-                # 落库成功后才触发；失败只记日志，绝不影响本轮响应。
-                if self.profile_service is not None:
-                    asyncio.get_running_loop().create_task(
-                        self.profile_service.maybe_extract(
-                            user_input, new_messages, trace_id=trace_id
-                        )
-                    )
-            except Exception as exc:
-                write_span.set_error(f"{type(exc).__name__}: {exc}")
-                result.degraded = True
-                yield DegradedEvent(
-                    trace_id=trace_id,
-                    metadata={"component": "memory", "error": str(exc)},
-                )
+        """兼容委托壳：落库 + 画像抽取已迁到 ``RunFinalizer``（B3-4）。
+
+        ``persister`` / ``conversation_store`` / ``profile_service`` 按每次
+        调用从 self 现取（构造后替换依赖的既有装配与单测方式继续生效）。
+        """
+        async for _ev in self._run_finalizer.persist_and_extract(
+            memory_id=memory_id,
+            history=history,
+            user_input=user_input,
+            state=state,
+            result=result,
+            trace_id=trace_id,
+            persister=self.persister,
+            conversation_store=self.conversation_store,
+            profile_service=self.profile_service,
+        ):
+            yield _ev
 
     async def _finalize(
         self,
@@ -1015,47 +989,21 @@ class EnginePhases:
         trace_id: str,
         started: float,
     ) -> AsyncIterator[Event]:
-        """指标收口 + AgentEnd 结束事件。"""
-        self.metrics.observe("request_duration_ms", (time.monotonic() - started) * 1000)
-        if result.error:
-            self.metrics.inc("errors_total")
-        if result.degraded:
-            self.metrics.inc("degraded_total")
+        """兼容委托壳：指标收口 + 任务终态化 + AgentEnd 已迁到 ``RunFinalizer``（B3-4）。
 
-        # ---- Phase 5：任务终态化（B3-3 终态语义）----
-        # 优先级：异常 → FAILED；执行后审计失败 → NEEDS_REVIEW（待核查）；
-        # 写工具结果未核实 → UNKNOWN（待对账）；审批短路 → WAITING_APPROVAL；
-        # 其余 → SUCCEEDED。取消/客户端断开由 run() 的 finally 收口（不经过这里）。
-        # 短路分支在 task_tracker.begin() 之前返回，state.task_id 为空 → 不收尾。
-        tracker = getattr(state, "task_tracker", None)
-        if tracker is None and state.task_id:
-            tracker = self.task_tracker
-        if tracker is not None and getattr(tracker, "task_id", None):
-            if result.error:
-                status = "FAILED"
-            elif state.needs_review:
-                status = "NEEDS_REVIEW"
-            elif state.has_unknown_write:
-                status = "UNKNOWN"
-            elif state.approval_required:
-                status = "WAITING_APPROVAL"
-            else:
-                status = "SUCCEEDED"
-            # B3-3：先同步锁定终态（取消竞态下 finally 不会改写），再取消免疫落库
-            tracker.lock_status(status)
-            done, _ = await run_sync_io_protected(tracker.finish, status)
-            if not done:
-                raise asyncio.CancelledError
-
-        yield AgentEndEvent(
+        走到这里的都是正常完成 / 短路完成路径，Run 级 outcome 显式传
+        ``completed``；取消 / 异常 / 断开由 ``AgentEngine.run()`` 的
+        ``finally`` 兜底（B3-3），不经过本方法。
+        """
+        async for _ev in self._run_finalizer.finalize(
+            "completed",
+            result=result,
+            state=state,
+            turns=turns,
             trace_id=trace_id,
-            metadata={
-                "turns": turns,
-                "tool_calls": [c.name for c in result.tool_calls],
-                "text_length": len(result.text),
-                "degraded": result.degraded,
-                "corrective_retries": state.corrective_used,
-                "approval_auto_executed": state.approval_auto_executed,
-            },
-        )
+            started=started,
+            metrics=self.metrics,
+            task_tracker=self.task_tracker,
+        ):
+            yield _ev
 
