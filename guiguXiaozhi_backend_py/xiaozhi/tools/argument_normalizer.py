@@ -53,22 +53,25 @@ for _canonical, _aliases in _ALIASES.items():
         _ALIAS_TO_CANONICAL.setdefault(_alias, _canonical)
 
 
-def _coerce_scalar(value: Any) -> Any:
+def _coerce_scalar(value: Any, expected_type: str = "string") -> Any:
     """值级自愈：修小模型的常见参数形态错误（事故 2026-11-10）。
 
-    * 嵌套单键 dict（``{"date": "2026-11-11"}``）→ 解包出字符串；
-    * int/float（``20261111``）→ 转字符串（工具层全部按字符串处理）；
+    * 嵌套单键 dict（``{"date": "2026-11-11"}``）→ 仅当 schema 声明为 string
+      时解包出标量（声明 object 的参数保留 dict 原样）；
+    * int/float（``20261111``）→ **仅当 schema 声明为 string** 时转字符串
+      （旧版工具全部按字符串处理；B7 起声明 integer/number 的参数保留数值，
+      避免「自愈」把合法数值破坏成类型错误）；
     * 其余（list、多键 dict 等）原样保留，交给上层校验报错。
     """
     if isinstance(value, dict):
-        if len(value) == 1:
+        if expected_type == "string" and len(value) == 1:
             inner = next(iter(value.values()))
             if isinstance(inner, str):
-                return _coerce_scalar(inner)
+                return _coerce_scalar(inner, expected_type)
         return value
     if isinstance(value, bool):
         return value
-    if isinstance(value, (int, float)):
+    if isinstance(value, (int, float)) and expected_type == "string":
         return str(value)
     return value
 
@@ -163,6 +166,7 @@ def normalize_arguments_by_schema(
     if not isinstance(args, dict):
         return {}
     schema_map = _schema_alias_map(definition)
+    param_types = {param.name: param.type for param in definition.parameters}
     normalized: Dict[str, Any] = {}
     unknown_values: List[Any] = []
 
@@ -170,14 +174,16 @@ def normalize_arguments_by_schema(
         key = str(raw_key).strip()
         canonical = schema_map.get(key) or _ALIAS_TO_CANONICAL.get(key)
         if canonical and canonical not in normalized:
-            normalized[canonical] = _coerce_scalar(value)
+            normalized[canonical] = _coerce_scalar(
+                value, param_types.get(canonical, "string")
+            )
         else:
             unknown_values.append(value)
 
     if unknown_values:
         for param, value in zip(definition.parameters, unknown_values):
             if param.name not in normalized:
-                normalized[param.name] = _coerce_scalar(value)
+                normalized[param.name] = _coerce_scalar(value, param.type)
 
     return normalized
 

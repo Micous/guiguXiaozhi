@@ -219,6 +219,13 @@ class ToolCoordinator:
                         and call.name in WRITE_TOOL_NAMES
                     ):
                         metrics.inc("tool_unknown_total")
+                    # B7：把执行层解释出的重试决策与结构校验留痕到 span
+                    if meta.get("retry_decision"):
+                        tool_span.set_attribute("retry_decision", meta["retry_decision"])
+                    if meta.get("result_schema_violation"):
+                        tool_span.set_attribute("result_schema_violation", True)
+                    if meta.get("timeout_seconds"):
+                        tool_span.set_attribute("tool_timeout_seconds", meta["timeout_seconds"])
                     if meta.get("audit_after_failed"):
                         # B3-3（规则 9）：副作用已提交、审计未落盘 → 任务待核查，
                         # 不得假装回滚；ToolResult 仍按真实执行结果返回。

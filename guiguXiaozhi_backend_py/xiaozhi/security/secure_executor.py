@@ -8,11 +8,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
 
-from xiaozhi.core.tool import Tool, ToolResult
+from xiaozhi.core.tool import Tool, ToolDefinition, ToolResult
+from xiaozhi.runtime.response_gate import UNKNOWN_NOTICE
+from xiaozhi.tools.result_validator import retry_decision, validate_result_schema
 from xiaozhi.ops.audit import AuditLogger, AuditWriteError
 from xiaozhi.security.approval_service import (
     ApprovalRejected,
@@ -118,6 +121,28 @@ class SecureToolExecutor:
         scope = approval_scope_for_args(tool_call.args)
         definition = tool.definition()
 
+        # ---- L0.5 逐工具权限契约（B7，方案 §3.2 规则 3）----
+        # permissions_required 必须逐项校验，不靠 YAML _policy 或 CHAT_WRITE_SCOPE
+        # 代替；认证关闭时沿用一期行为（无 Principal 可判定）。
+        ctx = get_approval_context()
+        if ctx.auth_enabled:
+            missing = [
+                s for s in definition.permissions_required
+                if not ctx.principal.has_scope(s)
+            ]
+            if missing:
+                if self.metrics is not None:
+                    self.metrics.inc("tool_scope_denied_total")
+                logger.warning(
+                    "工具所需 scope 缺失：tool=%s missing=%s trace=%s",
+                    tool_call.tool_name, missing, tool_call.trace_id,
+                )
+                return self._approval_denied(
+                    "missing_tool_scope",
+                    f"当前账号缺少工具【{tool_call.tool_name}】所需权限："
+                    f"{'、'.join(missing)}，操作未执行。",
+                )
+
         # ---- L0 审批门控（灰度：approval_service=None 时整段不进入执行路径）----
         # 写工具必须先有「用户明确确认」签发的、绑定本次参数的一次性 token。
         # 模型自述「已同意」、请求体里塞 approved=true、YAML 里的 OVERRIDE
@@ -212,7 +237,7 @@ class SecureToolExecutor:
         invalid = validate_arguments(tool_call.args, definition)
         if invalid:
             return ToolResult.fail(invalid, error_type="ValidationError")
-        invalid = self._validate_generic(tool_call)
+        invalid = self._validate_generic(tool_call, definition)
         if invalid:
             return ToolResult.fail(invalid, error_type="ValidationError")
 
@@ -234,14 +259,60 @@ class SecureToolExecutor:
                     error_type="PromptInjection",
                 )
 
-        # ---- L4 执行 + 审计 ----
+        # ---- L4 执行（强制执行 ToolDefinition.timeout_seconds）+ 审计 ----
+        # asyncio.wait_for 只控制本地等待，不代表远端停止处理：
+        # 写工具超时 → authoritative_status=UNKNOWN（可能已产生副作用，须对账）；
+        # 只读工具超时 → 确定失败，不制造 phantom UNKNOWN（B3-3 口径）。
+        timeout = float(definition.timeout_seconds)
         try:
-            result = await tool.timed_call(tool_call.args)
+            result = await asyncio.wait_for(
+                tool.timed_call(tool_call.args), timeout=timeout
+            )
+        except asyncio.TimeoutError:
+            if self.metrics is not None:
+                self.metrics.inc("tool_timeout_total")
+            logger.warning(
+                "工具执行超时：tool=%s timeout=%.1fs trace=%s",
+                tool_call.tool_name, timeout, tool_call.trace_id,
+            )
+            if definition.is_write:
+                result = ToolResult.fail(
+                    UNKNOWN_NOTICE,
+                    error_type="ToolTimeout",
+                    authoritative_status="UNKNOWN",
+                    timeout_seconds=timeout,
+                )
+            else:
+                result = ToolResult.fail(
+                    f"工具【{tool_call.tool_name}】查询超时（{timeout:g}s），请稍后重试。",
+                    error_type="ToolTimeout",
+                    timeout_seconds=timeout,
+                )
+            result.execution_time = timeout
+        except asyncio.CancelledError:
+            # 外部取消由 ToolCoordinator.settle_cancelled_tool 收口
+            raise
         except Exception as exc:  # 兜底：工具异常不外泄
             logger.exception("工具执行异常")
             result = ToolResult.fail(
                 f"工具执行异常：{type(exc).__name__}: {exc}", error_type="ToolExecutionError"
             )
+
+        # ---- B7：结果结构校验 + 重试策略解释 ----
+        violation = validate_result_schema(result, definition)
+        if violation:
+            if self.metrics is not None:
+                self.metrics.inc("tool_result_schema_violation_total")
+            result.metadata = dict(result.metadata or {})
+            result.metadata["result_schema_violation"] = violation
+            if definition.is_write:
+                # 副作用可能已提交，绝不宣称失败或回滚 → 结果待核实
+                result.metadata["authoritative_status"] = "UNKNOWN"
+            else:
+                result = ToolResult.fail(violation, error_type="ResultSchemaViolation")
+        result.metadata = dict(result.metadata or {})
+        result.metadata["retry_decision"] = retry_decision(definition, result)
+
         audit_after_ok = self._audit_after_execution(
             "tool_execution",
             tool_name=tool_call.tool_name,
@@ -364,13 +435,26 @@ class SecureToolExecutor:
         )
 
     @staticmethod
-    def _validate_generic(tool_call: ToolCall) -> Optional[str]:
-        """通用入参体检：参数必须是字符串、长度受限、键名受限"""
+    def _validate_generic(
+        tool_call: ToolCall, definition: Optional[ToolDefinition] = None
+    ) -> Optional[str]:
+        """通用入参体检：尊重 JSON Schema 声明的类型，字符串单独做长度限制。
+
+        B7（方案 §3.2 规则 4）：不再把所有参数强制要求为字符串；``validate_arguments``
+        已按 schema 校验类型，这里只对声明为 string 的参数坚持字符串，
+        并对任意字符串值做 512 字符上限检查。
+        """
+        declared = (
+            {p.name: p.type for p in definition.parameters}
+            if definition is not None else {}
+        )
         for key, value in tool_call.args.items():
             if value is None:
                 continue
-            if not isinstance(value, str):
+            if isinstance(value, str):
+                if len(value) > 512:
+                    return f"参数 {key} 过长（超过 512 字符）。"
+                continue
+            if declared.get(key, "string") == "string":
                 return f"参数 {key} 必须是字符串，收到的是 {type(value).__name__}。"
-            if len(value) > 512:
-                return f"参数 {key} 过长（超过 512 字符）。"
         return None

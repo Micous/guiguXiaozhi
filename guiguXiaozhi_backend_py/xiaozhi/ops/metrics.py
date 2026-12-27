@@ -64,6 +64,12 @@ DEFAULT_COUNTERS = (
     "task_needs_review_total",
     # B3-3：工具执行结果不确定（工具返回 UNKNOWN 或写工具执行中被取消）
     "tool_unknown_total",
+    # B7：工具级 timeout_seconds 触发（写工具转 UNKNOWN，只读为确定失败）
+    "tool_timeout_total",
+    # B7：逐工具 permissions_required 校验拒绝
+    "tool_scope_denied_total",
+    # B7：工具返回 JSON 结果不符合 result_schema
+    "tool_result_schema_violation_total",
     # B3-3：工具已执行但执行后审计写入失败（副作用已发生，须对账）
     "audit_after_failed_total",
     # B4：本次会话消息未持久化（CAS 冲突放弃写入 / 存储异常）的次数。
