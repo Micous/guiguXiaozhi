@@ -355,6 +355,26 @@ cp .env.example .env          # 可选；默认值即可直接运行
 （`http.request` → `memory.load` → `retrieval.search` → `context.assemble` →
 `llm.chat` → `tool.execute` → `memory.write`）。
 
+#### 形态 A 一键演示（内网 / 教学演示收口）
+
+当前主线处于 **B0–B8 生产化批次完成后的形态 A 阶段性冻结**（基线 `183df96`，全量回归
+`1123 passed / 6 skipped`），不引入 LangChain / LangGraph，也不继续为重构而重构。
+号源由本地 HIS 替身（`local_his`）或 `mock` 提供，**不是医院真实号源**。
+
+后端启动后（开启 `AUTH_ENABLED=true` / `APPROVAL_ENABLED=true` 时可演示完整审批闭环）：
+
+```bash
+cd guiguXiaozhi_backend_py
+./.venv/bin/python scripts/demo_form_a.py                 # 完整演示：问候/急症分流/RAG/查号源/预约审批/越权403/取消审批
+./.venv/bin/python scripts/demo_form_a.py --quick          # 秒级模式：只跑 0 次模型调用的确定性场景
+./.venv/bin/python scripts/demo_form_a.py --base-url http://127.0.0.1:8099
+```
+
+脚本会核对 MySQL 真实落库状态、`tool_executions` 执行终态与 trace span 树，生成
+`logs/demo-form-a-report.json` 与 `.md` 报告。配套剧本与讲解要点见
+[`docs/形态A-演示剧本与交付说明.md`](docs/形态A-演示剧本与交付说明.md)，冻结边界与
+形态 B/C 未启动原因见 [`docs/主体Agent整改-阶段性冻结与形态决策.md`](docs/主体Agent整改-阶段性冻结与形态决策.md)。
+
 #### 测试、评估与 A/B 对比
 
 ```bash
