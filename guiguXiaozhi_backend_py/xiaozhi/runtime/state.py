@@ -107,6 +107,10 @@ class TurnState:
     run_id: Optional[str] = None
     turn_id: Optional[str] = None
 
+    # ---- B8：上下文预算与信任清单（可观测性，不参与业务判定）----
+    context_manifest: Optional[Any] = None
+    context_estimated_tokens: int = 0
+
     # ---- 查询能力 ----
 
     def tool_can_execute(self) -> bool:

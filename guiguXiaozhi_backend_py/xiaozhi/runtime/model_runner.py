@@ -256,6 +256,18 @@ class ModelRunner:
                     llm_span.set_attribute("tool_call_count", len(response.tool_calls))
                     llm_span.set_attribute("prompt_tokens", response.prompt_tokens)
                     llm_span.set_attribute("eval_tokens", response.eval_tokens)
+                    # B8：记录估算与实际 prompt token 的偏差（估算口径为离线近似）
+                    estimated = getattr(state, "context_estimated_tokens", 0)
+                    if estimated > 0:
+                        llm_span.set_attribute("estimated_prompt_tokens", estimated)
+                        if response.prompt_tokens > 0:
+                            llm_span.set_attribute(
+                                "prompt_token_deviation",
+                                response.prompt_tokens - estimated,
+                            )
+                    manifest = getattr(state, "context_manifest", None)
+                    if manifest is not None and response.prompt_tokens > 0:
+                        manifest.actual_prompt_tokens = response.prompt_tokens
                     llm_span.set_attribute(
                         "quality_reasons", ";".join(finding.reasons)
                     )

@@ -226,7 +226,7 @@ async def test_approval_notice_reaches_model_context_when_enabled():
         dropped_items = 0
         total_tokens = 0
 
-        def assemble(self, system_prompt, user_input, history, knowledge="", profile=""):
+        def assemble(self, system_prompt, user_input, history, knowledge="", profile="", **kwargs):
             seen["system_prompt"] = system_prompt
             return _CaptureContext()
 

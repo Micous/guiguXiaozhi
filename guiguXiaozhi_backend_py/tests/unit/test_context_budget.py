@@ -146,11 +146,16 @@ def test_rule_based_summary_captures_tools_and_outcomes():
 
 
 def test_summarizer_prepends_summary_when_trimming():
-    """裁剪发生且摘要放得下 → 摘要消息塞回窗口头部"""
+    """裁剪发生且摘要放得下 → 摘要以不可信 user 消息塞回窗口头部（B8 修复角色提升）"""
+    from xiaozhi.memory.context_manifest import TrustLevel
+
     assembler = ContextAssembler(token_budget=120, summarizer=rule_based_summary)
     context = assembler.assemble("s", "hi", _history())
-    assert context.history[0].role == Role.SYSTEM
+    assert context.history[0].role == Role.USER
+    assert context.history[0].role != Role.SYSTEM
+    assert context.history[0].metadata["trust_level"] == TrustLevel.HISTORY_SUMMARY
     assert "摘要" in context.history[0].content
+    assert context.summary_range == (0, 0)
     # 被裁的长消息没有直接丢掉：摘要里保留了痕迹
     assert "用户问过" in context.history[0].content
 

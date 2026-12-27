@@ -28,13 +28,13 @@ if TYPE_CHECKING:  # 仅供类型标注，避免与 engine.py 循环导入
 from xiaozhi.core.event import (
     DegradedEvent,
     Event,
-    RetrievalEvent,
     TextResponseEvent,
     ToolExecuteEvent,
     ToolResultEvent,
 )
 from xiaozhi.core.message import Message, ToolCall
 from xiaozhi.core.tool import ToolResult
+from xiaozhi.memory.context_service import APPROVAL_PROMPT_NOTE, ContextService
 from xiaozhi.memory.service import MemoryService
 from xiaozhi.models.quality import booking_executed_in_history, corrective_prompt
 from xiaozhi.ops.bounded_io import run_sync_io
@@ -42,18 +42,13 @@ from xiaozhi.reliability.resilience import degraded_reply
 from xiaozhi.runtime.approval_execution import approved_operation_reply
 from xiaozhi.runtime.engine_helpers import _last_assistant_text
 from xiaozhi.reliability.tracing import trace_span
-from xiaozhi.runtime.intent import GREETING_REPLY, should_inject_knowledge
+from xiaozhi.runtime.intent import GREETING_REPLY
 from xiaozhi.runtime.task_tracker import ToolStartStatus
 from xiaozhi.runtime.tool_cancellation import settle_cancelled_tool
 from xiaozhi.runtime.write_tools import WRITE_TOOL_NAMES
-from xiaozhi.runtime.response_gate import is_write_operation
 from xiaozhi.runtime.state import TurnState
 from xiaozhi.runtime.appointment_guard import DepartmentGuardVerdict
-from xiaozhi.security.medical_safety import (
-    BOUNDARY_PROMPT,
-    SafetyVerdict,
-    assess_medical_safety,
-)
+from xiaozhi.security.medical_safety import SafetyVerdict
 from xiaozhi.security.secure_executor import ToolCall as SecureToolCall
 from xiaozhi.security.approval_service import ApprovalRejected, get_approval_context
 
@@ -75,32 +70,7 @@ APPROVAL_EXECUTION_PROMPT = (
     "调用成功后请把工具返回的结果如实转述给用户。"
 )
 
-# 审批闭环开启时追加给模型的说明。
-#
-# 2026-11-11 真实前端联调实测（用户报"预约挂号，没有审批弹窗"）：
-# 模型说「好的，正在为您预约呼吸内科的号，请稍等片刻。…请确认无误后点击
-# 确认按钮完成预约。」—— 同一轮**零工具调用**：
-#   1. 它把"确认"当成**自己的事**，于是不真的调工具 → 写操作没进审批门控
-#      → 后端不下发审批标记 → 前端没有确认弹窗 → 用户的挂号请求石沉大海；
-#   2. 它编出一个**并不存在**的"确认按钮"（系统里的确认窗由前端渲染，
-#      模型无从得知），用户照着找会落空。
-#
-# 告诉模型"确认窗由系统弹出、你只管调工具"，既消除幻觉指令，
-# 又让它走真正的工具路径 → 审批门控才有机会生效。
-APPROVAL_PROMPT_NOTE = (
-    "【审批说明】涉及创建或修改业务记录的操作（预约挂号、取消预约挂号等），"
-    "系统会在你调用工具后**弹出确认窗**，由用户本人核对参数并点击确认，"
-    "确认通过后操作才会真正执行。"
-    "因此：1) 你只需要**如实调用工具**并填好参数，不要描述将要执行的动作；"
-    "2) 不要让用户去点击任何按钮或自行确认——确认窗会自己弹出；"
-    "3) 工具返回“需要确认”时，只需简短告知用户在确认窗口中核对即可。"
-    # 2026-11-11 第十轮事故：模型在同一轮里既问用户意见、又称"我这就预约"，
-    # 紧接着真的调了工具 → 确认窗弹出。用户看到的观感是
-    # "我还没回答'是否同意换成呼吸内科'，弹窗就先弹了"，
-    # 而弹窗里的科室是**模型自己替他选的**。所以要明确二选一：
-    "4) 信息齐全就直接调用工具；需要用户表态（科室存疑、日期待定等）就先停下询问，"
-    "不要在同一轮里既询问又调用写工具——确认窗只在你已经确定参数时才弹。"
-)
+# 审批说明常量已迁至 memory/context_service.py（B8），此处保留同名导入供既有测试引用。
 
 
 class EnginePhases:
@@ -288,101 +258,25 @@ class EnginePhases:
         trace_id: str,
         outcome: Dict[str, Any],
     ) -> AsyncIterator[Event]:
-        """检索知识 + 组装上下文（检索事件实时下发，结果写入 outcome）。"""
-        # ---- 检索知识 ----
-        # 操作类请求（预约/取消/查号源/查专家）不注入知识：
-        # 实测注入后模型会把请求当成"知识题"直接答题，工具调用率从 5/5 掉到 0/5。
-        #
-        # 关键：判定必须**带上上下文**。2026-11-10 真实联调发现，
-        # 助手问"是否需要我帮您预约？"，用户回"需要" —— 这两个字没有任何
-        # 操作关键词，纯文本正则漏判 → 注入知识 + 历史不中性化 →
-        # 模型直接照抄历史里的"预约成功啦"，工具一次都没调。
-        knowledge = ""
-        last_assistant_text = _last_assistant_text(history)
-        inject_knowledge = should_inject_knowledge(user_input, last_assistant_text)
-        # 操作类请求：历史里的完成态回复会误导小模型跳过工具调用（B1 实测）
-        operation_request = not inject_knowledge
-        if self.retriever is not None and inject_knowledge:
-            with trace_span("retrieval.search", trace_id=trace_id) as retrieval_span:
-                hits = await self.retriever.retrieve(user_input, top_k=2)
-                retrieval_span.set_attribute("hit_count", len(hits))
-                retrieval_span.set_attribute("injected", True)
-                if hits:
-                    knowledge = "\n\n".join(h.text for h in hits)
-                    retrieval_span.set_attribute(
-                        "hits",
-                        [
-                            {
-                                "score": round(h.score, 5),
-                                "heading_path": h.metadata.get("heading_path", ""),
-                            }
-                            for h in hits
-                        ],
-                    )
-                    # 结构化事件：此前检索步骤只进 trace，
-                    # events 通道里看不到"知识是什么时候注入的"
-                    yield RetrievalEvent(
-                        trace_id=trace_id,
-                        metadata={
-                            "hit_count": len(hits),
-                            "top_heading": hits[0].metadata.get("heading_path", ""),
-                        },
-                    )
+        """兼容委托壳：实现已迁到 ``memory/context_service.py`` 的 ``ContextService``。
 
-        # ---- 组装上下文 ----
-        with trace_span("context.assemble", trace_id=trace_id) as context_span:
-            # ---- 患者画像（P2-M4）：只在开关打开时非空；失败返回空串不阻断 ----
-            profile = ""
-            if getattr(self, "profile_injector", None) is not None:
-                profile = await self.profile_injector.build_segment(user_input, history)
-                if profile:
-                    context_span.set_attribute("profile_injected", True)
-            # ---- 审批闭环说明（Phase 2）----
-            # 审批开启时，写操作会被系统拦下并弹出**确认窗**（前端渲染）。
-            # 不告诉模型这件事，它就会自己编一个不存在的确认流程——
-            # 2026-11-11 真实联调实测：模型输出"请确认无误后点击确认按钮完成预约"，
-            # 而系统里根本没有那个按钮（用户照着找会落空），
-            # 同时它把确认当成自己的事就**不会真的调工具** → 审批门控形同虚设。
-            system_prompt = self.system_prompt
-            if self._approval_enabled():
-                system_prompt = f"{system_prompt}\n\n{APPROVAL_PROMPT_NOTE}"
-                context_span.set_attribute("approval_notice_injected", True)
-            # ---- Phase 7：医疗内容边界 ----
-            # 非急症、非越界的正常医疗咨询（"气管炎要注意什么饮食"）照常交给模型，
-            # 但必须约束口径：不许下诊断结论、不许推药、不许判断检查结果。
-            # 纯办理类请求（预约/取消/查号源）不含医疗词 → 提示词零变化，
-            # 保证既有工具调用行为不受影响。
-            #
-            # 这里重新判定一次（纯函数、无 IO）：宁可多算一次，也不让
-            # _prepare_messages 的调用方必须记得传 verdict —— 漏传就是漏保护。
-            safety = assess_medical_safety(user_input)
-            if safety.boundary_prompt:
-                system_prompt = f"{system_prompt}\n\n{BOUNDARY_PROMPT}"
-                context_span.set_attribute("medical_boundary_injected", True)
-                self.metrics.inc("medical_boundary_prompt_total")
-            context = self.context_assembler.assemble(
-                system_prompt, user_input, history, knowledge=knowledge, profile=profile
-            )
-            context_span.set_attribute("history_kept", len(context.history))
-            context_span.set_attribute("dropped_items", context.dropped_items)
-            context_span.set_attribute("total_tokens", context.total_tokens)
-            context_span.set_attribute(
-                "operation_history_neutralized", operation_request
-            )
-
-        messages = context.to_messages(
-            user_input, neutralize_history=operation_request
-        )
-        tools = self.tool_registry.list_definitions()
-        known_tool_names = [d.name for d in tools]
-        outcome["messages"] = messages
-        outcome["tools"] = tools
-        outcome["known_tool_names"] = known_tool_names
-        outcome["operation_request"] = operation_request
-        # ---- Phase 4 写操作判定（Response Gate）----
-        # 与 operation_request 的区别：只要"写"意图（预约/取消/退号/含身份证号），
-        # 查询类（查号源/查专家）不进写模式 —— 读取类请求继续流式输出。
-        outcome["write_operation"] = is_write_operation(user_input, last_assistant_text)
+        运行时依赖按调用现取（不在构造期快照），支持构造后替换
+        ``context_assembler`` / ``tool_registry`` / ``metrics`` 等既有注入方式。
+        """
+        async for _ev in self._context_service.prepare(
+            user_input=user_input,
+            history=history,
+            trace_id=trace_id,
+            outcome=outcome,
+            system_prompt=self.system_prompt,
+            retriever=self.retriever,
+            profile_injector=getattr(self, "profile_injector", None),
+            context_assembler=self.context_assembler,
+            tool_registry=self.tool_registry,
+            metrics=self.metrics,
+            approval_enabled=self._approval_enabled(),
+        ):
+            yield _ev
 
     async def _chat_turn(
         self,

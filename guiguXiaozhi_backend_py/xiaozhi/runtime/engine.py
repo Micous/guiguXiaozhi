@@ -23,6 +23,7 @@ from typing import Any, AsyncIterator, Callable, Dict, Iterable, List, Optional
 from xiaozhi.core.event import AgentEndEvent, AgentStartEvent, Event
 from xiaozhi.core.message import Role, ToolCall, Message
 from xiaozhi.memory.context import ContextAssembler
+from xiaozhi.memory.context_service import ContextService
 from xiaozhi.memory.service import MemoryService
 from xiaozhi.memory.store import ConversationStore
 from xiaozhi.ops.bounded_io import run_sync_io, run_sync_io_protected
@@ -156,6 +157,8 @@ class AgentEngine(EnginePhases):
         # task_tracker 由委托壳按每次调用传入，不在构造期快照，保住构造后
         # 替换依赖的既有装配与单测方式。
         self._run_finalizer = RunFinalizer()
+        # B8：上下文资料选择、信任标签与预算分配迁到无状态 ContextService
+        self._context_service = ContextService()
 
     async def run(
         self,
@@ -415,6 +418,33 @@ class AgentEngine(EnginePhases):
             # B4：本次 Run 的 Turn 身份贯穿落库（稳定 message_id / run_id / turn_id）
             state.run_id = run_ctx.run_id
             state.turn_id = run_ctx.turn_id
+            # B8：本轮上下文估算 token 与信任清单，供模型调用后记录估算偏差
+            state.context_manifest = prep.get("manifest")
+            state.context_estimated_tokens = int(prep.get("estimated_tokens") or 0)
+
+            # B8：预算耗尽时明确拒绝，绝不把超长用户输入静默截断后送进模型；
+            # 但仍走落库 + AgentEndEvent 收口，不留下悬挂 Run（方案 §1 / §4.3）。
+            if prep.get("reject_message"):
+                result.text = prep["reject_message"]
+                result.degraded = True
+                async for _ev in self._persist_and_extract(
+                    memory_id=memory_id,
+                    history=history,
+                    user_input=user_input,
+                    state=state,
+                    result=result,
+                    trace_id=trace_id,
+                ):
+                    yield _ev
+                async for _ev in self._finalize(
+                    result=result,
+                    state=state,
+                    turns=0,
+                    trace_id=trace_id,
+                    started=started,
+                ):
+                    yield _ev
+                return
             # B3-3：本次 Run 的独立任务追踪绑定（后续工具执行/收尾统一从这里取）
             state.task_tracker = task_tracker
             # Phase 4：写操作模式（Response Gate 的完成态确定性门控）

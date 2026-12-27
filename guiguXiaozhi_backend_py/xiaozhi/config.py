@@ -163,6 +163,11 @@ class Settings(BaseSettings):
     # ---------- 记忆 ----------
     memory_max_messages: int = 20
     memory_token_budget: int = 4000
+    # B8：完整 prompt 预算 = min(memory_token_budget, ollama_num_ctx - 安全余量)
+    # 扣除工具 schema 与消息协议 overhead 后再分配画像/历史/RAG/摘要
+    context_safety_margin_tokens: int = 512
+    context_protocol_overhead_per_message: int = 4
+    context_base_overhead_tokens: int = 8
 
     # ---------- 运行时 ----------
     max_turns: int = 6

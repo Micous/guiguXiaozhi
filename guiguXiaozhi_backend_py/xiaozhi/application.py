@@ -828,6 +828,10 @@ async def get_application(settings: Optional[Settings] = None) -> Application:
         context_assembler=ContextAssembler(
             token_budget=settings.memory_token_budget,
             summarizer=rule_based_summary,
+            model_context_limit=settings.ollama_num_ctx,
+            safety_margin_tokens=settings.context_safety_margin_tokens,
+            protocol_overhead_per_message=settings.context_protocol_overhead_per_message,
+            base_overhead_tokens=settings.context_base_overhead_tokens,
         ),
         system_prompt=load_system_prompt(doctor_service),
         retriever=rag,

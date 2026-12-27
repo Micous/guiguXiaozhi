@@ -77,6 +77,8 @@ DEFAULT_COUNTERS = (
     "memory_save_not_persisted_total",
     # B4：读历史时发现未完成 Turn（只有 user 没有 assistant 等）的次数
     "memory_incomplete_turn_total",
+    # B8：系统提示 + 当前输入 + 工具 schema + 协议开销超预算被明确拒绝的次数
+    "context_budget_exceeded_total",
     # B5：受控画像后台任务（并发上限 / 超时 / 异常 / 拒绝）
     "profile_task_submitted_total",
     "profile_task_completed_total",
