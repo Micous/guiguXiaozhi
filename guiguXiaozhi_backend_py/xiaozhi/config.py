@@ -94,6 +94,8 @@ class Settings(BaseSettings):
 
     # ---------- 向量库（Milvus） ----------
     milvus_uri: str = "http://localhost:19530"
+    # pymilvus 客户端级超时（秒）：默认 None 会触发长重试，Milvus 挂掉时阻塞数分钟
+    milvus_timeout_seconds: float = 2.0
     milvus_alias: str = "xiaozhi_knowledge_py"  # 与 Java 版分开，便于 A/B 对比
     milvus_metric_type: str = "COSINE"
     milvus_index_type: str = "FLAT"
@@ -121,6 +123,10 @@ class Settings(BaseSettings):
     rag_sparse_top_k: int = 20
     # 阈值必须跟分块策略一起标定（见 踩坑与优化记录.md 3.11）
     rag_dense_min_score: float = 0.35
+    # 稠密检索异步侧等待上限（秒）+ 跨请求熔断器，避免 Milvus 故障拖垮聊天请求
+    rag_dense_timeout_seconds: float = 2.5
+    rag_dense_breaker_threshold: int = 3
+    rag_dense_breaker_recovery_seconds: float = 30.0
     # 专家名单不参与聊天 RAG，只通过"查询科室专家"工具暴露
     rag_excluded_files: List[str] = Field(default_factory=lambda: ["doctors.md"])
 

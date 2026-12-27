@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
+from xiaozhi.reliability.resilience import CircuitBreaker
 from xiaozhi.reliability.tracing import trace_span
 
 logger = logging.getLogger(__name__)
@@ -54,6 +55,10 @@ class RagService:
         sparse_top_k: int = 20,
         dense_min_score: float = 0.35,
         excluded_files: Sequence[str] = ("doctors.md",),
+        *,
+        dense_timeout_seconds: float = 2.5,
+        dense_breaker: Optional[CircuitBreaker] = None,
+        metrics: Optional[Any] = None,
     ) -> None:
         self.vector_store = vector_store
         self.embedding_model = embedding_model
@@ -67,6 +72,12 @@ class RagService:
         # 故取 0.35 —— 保留 9/10 相关问题，只放过 1/7 无关问题。
         self.dense_min_score = dense_min_score
         self.excluded_files = set(excluded_files)
+        self.dense_timeout_seconds = dense_timeout_seconds
+        # 熔断器由 RagService 持有，跨请求共享（_retriever 每次检索新建轻量实例）
+        self.dense_breaker = dense_breaker or CircuitBreaker(
+            name="rag_dense", failure_threshold=3, recovery_timeout=30.0
+        )
+        self.metrics = metrics
         self.bm25 = BM25Index()
         self._ready = False
         self._degraded = False
@@ -271,6 +282,9 @@ class RagService:
             sparse_top_k=self.sparse_top_k,
             dense_min_score=self.dense_min_score,
             metadata_filter=lambda m: m.get("file_name") not in self.excluded_files,
+            dense_timeout_seconds=self.dense_timeout_seconds,
+            dense_breaker=self.dense_breaker,
+            metrics=self.metrics,
         )
 
     async def retrieve(self, query: str, top_k: int = 2) -> List[HybridHit]:
@@ -279,13 +293,24 @@ class RagService:
             return []
         with trace_span("retrieval.search") as span:
             span.set_attribute("query", query)
+            retriever = self._retriever()
             try:
-                hits = await self._retriever().search(query, top_k=top_k)
+                hits = await retriever.search(query, top_k=top_k)
             except Exception as exc:
                 span.set_error(f"{type(exc).__name__}: {exc}")
                 self._degraded = True
                 return []
 
+            if retriever.last_degrade_reason:
+                span.set_attribute("dense_degrade_reason", retriever.last_degrade_reason)
+                if self.metrics is not None:
+                    self.metrics.inc("retrieval_dense_degraded_total")
+            breaker_state = self.dense_breaker.state.value
+            span.set_attribute("dense_breaker_state", breaker_state)
+            if self.metrics is not None:
+                self.metrics.set_gauge(
+                    "retrieval_dense_breaker_open", 1 if breaker_state == "open" else 0
+                )
             span.set_attribute("hit_count", len(hits))
             span.set_attribute(
                 "hits",

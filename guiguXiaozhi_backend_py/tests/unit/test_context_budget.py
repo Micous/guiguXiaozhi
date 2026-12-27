@@ -149,7 +149,8 @@ def test_summarizer_prepends_summary_when_trimming():
     """裁剪发生且摘要放得下 → 摘要以不可信 user 消息塞回窗口头部（B8 修复角色提升）"""
     from xiaozhi.memory.context_manifest import TrustLevel
 
-    assembler = ContextAssembler(token_budget=120, summarizer=rule_based_summary)
+    # 冻结后 token 估算按真机偏差保守校准（约 1.2 倍），预算同步上调以容纳摘要
+    assembler = ContextAssembler(token_budget=140, summarizer=rule_based_summary)
     context = assembler.assemble("s", "hi", _history())
     assert context.history[0].role == Role.USER
     assert context.history[0].role != Role.SYSTEM

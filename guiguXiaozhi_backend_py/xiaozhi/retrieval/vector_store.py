@@ -120,12 +120,16 @@ class MilvusVectorStore(VectorStore):
         metric_type: str = "COSINE",
         index_type: str = "FLAT",
         max_version: int = 5,
+        timeout: float = 2.0,
     ) -> None:
         self.uri = uri
         self.alias = alias
         self.metric_type = metric_type
         self.index_type = index_type
         self.max_version = max_version
+        # pymilvus 默认 timeout=None 会走长重试（真机 Milvus 挂掉时阻塞约 3.5 分钟）。
+        # 显式设置客户端级超时，配合 HybridRetriever 的 wait_timeout + 熔断形成双保险。
+        self.timeout = max(0.1, float(timeout))
         self._lock = threading.Lock()
         self._client = None
         # 版本化重建期间把读写固定到指定物理集合（None = 跟随别名）。
@@ -149,7 +153,7 @@ class MilvusVectorStore(VectorStore):
         if self._client is None:
             from pymilvus import MilvusClient
 
-            self._client = MilvusClient(uri=self.uri)
+            self._client = MilvusClient(uri=self.uri, timeout=self.timeout)
         return self._client
 
     def _versioned_name(self, version: int) -> str:

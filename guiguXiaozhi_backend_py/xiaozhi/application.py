@@ -472,6 +472,7 @@ async def get_application(settings: Optional[Settings] = None) -> Application:
         alias=settings.milvus_alias,
         metric_type=settings.milvus_metric_type,
         index_type=settings.milvus_index_type,
+        timeout=settings.milvus_timeout_seconds,
     )
     rag = RagService(
         vector_store=vector_store,
@@ -485,6 +486,13 @@ async def get_application(settings: Optional[Settings] = None) -> Application:
         sparse_top_k=settings.rag_sparse_top_k,
         dense_min_score=settings.rag_dense_min_score,
         excluded_files=settings.rag_excluded_files,
+        dense_timeout_seconds=settings.rag_dense_timeout_seconds,
+        dense_breaker=CircuitBreaker(
+            name="rag_dense",
+            failure_threshold=settings.rag_dense_breaker_threshold,
+            recovery_timeout=settings.rag_dense_breaker_recovery_seconds,
+        ),
+        metrics=metrics,
     )
     # Phase 6：灌库（写向量集合）只允许**单写者**执行。
     #   rag_ingest_on_startup=true（默认）：沿用一期行为，启动即增量灌库，

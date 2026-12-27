@@ -123,12 +123,17 @@ def parse_tool_arguments(raw: Any) -> Dict[str, Any]:
 
 
 def estimate_tokens_approx(text: str) -> int:
-    """粗略估算 token 数（与分块器同一套口径）
+    """估算**模型请求**的 token 数（冻结后按真机偏差校准）。
 
-    中文 ≈ 1 字 ≈ 0.6 token，英文/数字 ≈ 4 字符 ≈ 1 token。
+    旧口径 ``ascii/4 + cjk/1.7`` 在 B8 / 冻结基线真机两次观测中系统性低估约 20%
+    （estimated=2631 vs prompt_tokens=3158；2589 vs 3114）。按 1.2 倍保守校准为
+    ``ascii/3.3 + cjk/1.4``：宁可略高估，也不让组装结果挤爆模型上下文窗口。
+
+    注意：``retrieval/chunker.py`` 的 ``estimate_tokens`` 负责向量块切分，
+    刻意保留旧口径，避免改变既有 Milvus 索引的块边界；本函数只服务上下文预算。
     """
     if not text:
         return 0
     ascii_chars = sum(1 for c in text if ord(c) < 128)
     cjk_chars = len(text) - ascii_chars
-    return int(ascii_chars / 4 + cjk_chars / 1.7) + 1
+    return int(ascii_chars / 3.3 + cjk_chars / 1.4) + 1

@@ -79,6 +79,11 @@ DEFAULT_COUNTERS = (
     "memory_incomplete_turn_total",
     # B8：系统提示 + 当前输入 + 工具 schema + 协议开销超预算被明确拒绝的次数
     "context_budget_exceeded_total",
+    # 冻结后边界修复：稠密检索有界等待 / 熔断降级
+    "retrieval_dense_timeout_total",
+    "retrieval_dense_failed_total",
+    "retrieval_dense_breaker_open_total",
+    "retrieval_dense_degraded_total",
     # B5：受控画像后台任务（并发上限 / 超时 / 异常 / 拒绝）
     "profile_task_submitted_total",
     "profile_task_completed_total",
