@@ -997,8 +997,8 @@ class EnginePhases:
         """兼容委托壳：落库 + 画像抽取已迁到 ``RunFinalizer``（B3-4）。
 
         ``persister`` / ``memory_service`` / ``conversation_store`` /
-        ``profile_service`` 按每次调用从 self 现取（构造后替换依赖的既有
-        装配与单测方式继续生效）。
+        ``profile_service`` / ``profile_task_manager`` 按每次调用从 self
+        现取（构造后替换依赖的既有装配与单测方式继续生效）。
         """
         async for _ev in self._run_finalizer.persist_and_extract(
             memory_id=memory_id,
@@ -1012,6 +1012,7 @@ class EnginePhases:
             profile_service=self.profile_service,
             memory_service=getattr(self, "memory_service", None) or MemoryService(),
             metrics=self.metrics,
+            profile_task_manager=getattr(self, "profile_task_manager", None),
         ):
             yield _ev
 

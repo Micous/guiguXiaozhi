@@ -22,6 +22,8 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Str
 from xiaozhi.core.event import EventType
 from xiaozhi.ops.prometheus import render_prometheus
 from xiaozhi.ops.redis_limiter import RateLimitBackendError
+from xiaozhi.profile.identity import reset_profile_key, set_profile_key
+from xiaozhi.profile.service import ProfileForgetIncompleteError
 from xiaozhi.repositories.errors import RepositoryUnavailable
 from xiaozhi.reliability.tracing import new_trace_id, set_trace_id
 from xiaozhi.security.approval_service import (
@@ -37,6 +39,7 @@ from xiaozhi.security.principal import (
     CHAT_WRITE_SCOPE,
     OPS_READ_SCOPE,
     PROFILE_FORGET_SCOPE,
+    PROFILE_SELF_FORGET_SCOPE,
     SESSION_CREATE_SCOPE,
     Principal,
 )
@@ -217,6 +220,15 @@ async def chat(request: Request):
                 auth_enabled=container.settings.auth_enabled,
             )
         )
+        # B5：请求级可信画像身份 —— 只由服务端已验证主体 + 服务端绑定表
+        # 派生；未绑定 / 认证关闭一律空串（fail-closed，绝不从聊天文本取身份）。
+        binding = getattr(container, "profile_binding", None)
+        profile_key = (
+            binding.trusted_key_for(principal.subject_id)
+            if container.settings.auth_enabled and binding is not None
+            else ""
+        )
+        profile_key_token = set_profile_key(profile_key)
         try:
             async with container.shutdown.inflight_request():
                 try:
@@ -260,6 +272,7 @@ async def chat(request: Request):
                         yield f"\n\n（服务暂时异常：{type(exc).__name__}）"
         finally:
             reset_approval_context()
+            reset_profile_key(profile_key_token)
 
     return StreamingResponse(
         generate(),
@@ -460,9 +473,41 @@ async def metrics(request: Request):
     }
 
 
+@router.delete("/v1/me/profile")
+@router.delete("/api/v1/me/profile")
+async def forget_own_profile(request: Request):
+    """用户本人自助删除画像（B5：身份只来自已认证 principal + 服务端绑定）。
+
+    不接受请求体/路径里的 user_key —— 只能删除自己服务端绑定的画像；
+    无可信绑定 key 时 fail-closed（404），删除未全部完成时 409 + 状态。
+    """
+    container = _container(request)
+    if not container.settings.auth_enabled:
+        return JSONResponse({"detail": "认证未启用，无法确认本人身份"}, status_code=404)
+    principal = _require_principal(request)
+    if not principal.has_scope(PROFILE_SELF_FORGET_SCOPE):
+        return JSONResponse({"detail": "需要 profile:self_forget 权限"}, status_code=403)
+    if container.profile_service is None or getattr(container, "profile_binding", None) is None:
+        return JSONResponse({"detail": "画像功能未启用"}, status_code=404)
+    user_key = container.profile_binding.trusted_key_for(principal.subject_id)
+    if not user_key:
+        return JSONResponse({"detail": "当前主体未绑定画像"}, status_code=404)
+    result = await container.profile_service.forget_with_status(user_key)
+    if not result.completed:
+        return JSONResponse(
+            {"detail": "画像删除未完成，可重试", "profile_delete": result.to_dict()},
+            status_code=409,
+        )
+    return {"user_key": user_key, "removed": result.mysql_removed, "completed": True}
+
+
 @router.delete("/profile/{user_key}")
 async def forget_profile(user_key: str, request: Request):
-    """"忘记我"——删除该用户全部画像事实（MySQL + 向量）。合规要求端点。"""
+    """运维管理员按 user_key 删除画像（B5 明确与自助接口分离）。
+
+    用户本人删除请走 ``DELETE /v1/me/profile``；本接口保留路径参数形态以兼容
+    既有运维流程，B9 身份权限生产化时进一步收紧授权主体。
+    """
     container = _container(request)
     if container.settings.auth_enabled:
         principal = _require_principal(request)
@@ -470,7 +515,14 @@ async def forget_profile(user_key: str, request: Request):
             return JSONResponse({"detail": "需要 profile:forget 权限"}, status_code=403)
     if container.profile_service is None:
         return JSONResponse({"detail": "画像功能未启用"}, status_code=404)
-    removed = await container.profile_service.forget(user_key)
+    try:
+        removed = await container.profile_service.forget(user_key)
+    except ProfileForgetIncompleteError as exc:
+        # 向量清理失败：不宣称删除完成，返回可重试状态
+        return JSONResponse(
+            {"detail": "画像删除未完成，可重试", "profile_delete": exc.result.to_dict()},
+            status_code=409,
+        )
     return {"user_key": user_key, "removed": removed}
 
 

@@ -1,7 +1,7 @@
 """患者画像结构化存储 —— P2-M2。
 
 MySQL `guiguxiaozhi.user_profile` 表（与预约表同库）：
-    user_key      VARCHAR(16)   sha256(身份证号)[:16]，无身份证号不建画像
+    user_key      VARCHAR(16)   HMAC-SHA256(服务端已验证的患者标识, 服务端密钥)[:16]
     fact_key      VARCHAR(32)   事实类型（ALLOWED_KEYS 之一）
     fact_value    TEXT          敏感字段 Fernet 密文，其余明文
     confidence    FLOAT
@@ -9,7 +9,10 @@ MySQL `guiguxiaozhi.user_profile` 表（与预约表同库）：
     updated_at    TIMESTAMP     覆盖式更新自动刷新（覆盖即天然遗忘）
     UNIQUE KEY (user_key, fact_key)
 
-合规红线：
+B5 身份红线：
+  * user_key 只能由**服务端已验证**的主体/患者绑定经 HMAC 派生；
+    禁止从聊天文本找身份证号，禁止裸身份证号或裸 SHA-256 作为跨存储关联标识；
+  * 抽取水位落 ``profile_extract_state`` 表，服务重启后不重复抽取；
   * 身份证号等敏感字段**密文落库**（Fernet，密钥 env PROFILE_SECRET_KEY）；
     密钥缺失 → 抛 ProfileDisabledError，装配层据此整体禁用画像模块并告警；
   * 画像与本表**绝不参与重复挂号判定**（find_duplicate 只认 appointment 表）。
@@ -18,6 +21,7 @@ MySQL `guiguxiaozhi.user_profile` 表（与预约表同库）：
 from __future__ import annotations
 
 import hashlib
+import hmac
 import logging
 import threading
 from abc import ABC, abstractmethod
@@ -36,9 +40,30 @@ class ProfileDisabledError(RuntimeError):
     pass
 
 
-def derive_user_key(id_card: str) -> str:
-    """身份证号 → 稳定匿名主键（不落原始号码做主键）。"""
-    return hashlib.sha256(id_card.strip().encode("utf-8")).hexdigest()[:16]
+def derive_user_key(patient_ref: str, *, secret: Optional[str] = None) -> str:
+    """服务端已验证的患者标识 → 稳定匿名主键（HMAC-SHA256，16 位 hex）。
+
+    B5：禁止裸身份证号或裸 SHA-256 作为跨存储关联标识。密钥来自
+    ``PROFILE_KEY_HMAC_SECRET``（缺省回落 ``PROFILE_SECRET_KEY``），也可由
+    调用方显式传入（用于密钥轮换期间用旧/新密钥双算）。
+    密钥缺失或无有效标识时抛 ``ProfileDisabledError``（fail-closed）。
+    """
+    ref = str(patient_ref or "").strip()
+    if not ref:
+        raise ProfileDisabledError("缺少服务端可信患者标识，无法派生 user_key")
+    if secret is None:
+        from xiaozhi.config import get_settings
+
+        settings = get_settings()
+        secret = settings.profile_key_hmac_secret or settings.profile_secret_key
+    if not secret:
+        raise ProfileDisabledError(
+            "PROFILE_KEY_HMAC_SECRET / PROFILE_SECRET_KEY 未配置——"
+            "无法 HMAC 派生 user_key（禁止裸 SHA-256 降级）"
+        )
+    return hmac.new(
+        secret.encode("utf-8"), ref.encode("utf-8"), hashlib.sha256
+    ).hexdigest()[:16]
 
 
 class FactCipher:
@@ -90,6 +115,14 @@ class ProfileRepository(ABC):
     @abstractmethod
     def delete(self, user_key: str) -> int:
         """删除该用户全部画像（"忘记我"），返回删除条数"""
+
+    def get_extract_watermark(self, user_key: str) -> int:
+        """读取已抽取到的消息数水位（B5；默认 0，子类按需持久化）。"""
+        return 0
+
+    def set_extract_watermark(self, user_key: str, message_count: int) -> None:
+        """推进已抽取水位（B5；默认 no-op，子类按需持久化）。"""
+        return None
 
     @staticmethod
     def _encode_value(fact: FactEntry, cipher: Optional[FactCipher]) -> str:
@@ -153,6 +186,17 @@ class MySQLProfileRepository(ProfileRepository):
                         ON UPDATE CURRENT_TIMESTAMP,
                     UNIQUE KEY uk_user_fact (user_key, fact_key),
                     KEY idx_user (user_key)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """
+            )
+            # B5：抽取水位持久化 —— 服务重启后不重复抽取同一批消息
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS profile_extract_state (
+                    user_key VARCHAR(16) NOT NULL PRIMARY KEY,
+                    last_message_count INT NOT NULL DEFAULT 0,
+                    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                        ON UPDATE CURRENT_TIMESTAMP
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                 """
             )
@@ -227,12 +271,48 @@ class MySQLProfileRepository(ProfileRepository):
             finally:
                 conn.close()
 
+    def get_extract_watermark(self, user_key: str) -> int:
+        try:
+            conn = self._connect()
+        except Exception as exc:
+            logger.warning("画像水位读取失败（按 0 处理）：%s", exc)
+            return 0
+        try:
+            cursor = conn.cursor(dictionary=True)
+            cursor.execute(
+                "SELECT last_message_count FROM profile_extract_state WHERE user_key=%s",
+                (user_key,),
+            )
+            row = cursor.fetchone()
+            return int(row["last_message_count"]) if row else 0
+        except Exception as exc:
+            logger.warning("画像水位读取失败（按 0 处理）：%s", exc)
+            return 0
+        finally:
+            conn.close()
+
+    def set_extract_watermark(self, user_key: str, message_count: int) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "INSERT INTO profile_extract_state (user_key, last_message_count) "
+                    "VALUES (%s, %s) ON DUPLICATE KEY UPDATE "
+                    "last_message_count=GREATEST(last_message_count, VALUES(last_message_count))",
+                    (user_key, max(0, int(message_count))),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
 
 class InMemoryProfileRepository(ProfileRepository):
     """内存实现（测试 / MySQL 不可用时的降级兜底）"""
 
     def __init__(self) -> None:
         self._data: Dict[str, Dict[str, StoredFact]] = {}
+        self._watermarks: Dict[str, int] = {}
         self._lock = threading.Lock()
 
     def upsert(self, user_key: str, fact: FactEntry, cipher: Optional[FactCipher] = None) -> None:
@@ -273,4 +353,15 @@ class InMemoryProfileRepository(ProfileRepository):
 
     def delete(self, user_key: str) -> int:
         with self._lock:
+            self._watermarks.pop(user_key, None)
             return len(self._data.pop(user_key, {}))
+
+    def get_extract_watermark(self, user_key: str) -> int:
+        with self._lock:
+            return int(self._watermarks.get(user_key, 0))
+
+    def set_extract_watermark(self, user_key: str, message_count: int) -> None:
+        with self._lock:
+            self._watermarks[user_key] = max(
+                self._watermarks.get(user_key, 0), int(message_count)
+            )

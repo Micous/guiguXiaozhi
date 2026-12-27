@@ -15,10 +15,14 @@ from typing import FrozenSet
 CHAT_WRITE_SCOPE = "chat:write"
 SESSION_CREATE_SCOPE = "session:create"
 OPS_READ_SCOPE = "ops:read"
-PROFILE_FORGET_SCOPE = "profile:forget"
+PROFILE_FORGET_SCOPE = "profile:forget"  # 运维按 user_key 删除他人画像
+PROFILE_SELF_FORGET_SCOPE = "profile:self_forget"  # 已登录主体删除自己绑定的画像
 
-# 普通登录主体只具备聊天与建会话权限；运维与「忘记我」是额外授予的。
-DEFAULT_SCOPES: FrozenSet[str] = frozenset({CHAT_WRITE_SCOPE, SESSION_CREATE_SCOPE})
+# 普通登录主体具备聊天、建会话与「删除本人画像」权限；
+# 运维读与按 user_key 删除他人画像是额外授予的。
+DEFAULT_SCOPES: FrozenSet[str] = frozenset(
+    {CHAT_WRITE_SCOPE, SESSION_CREATE_SCOPE, PROFILE_SELF_FORGET_SCOPE}
+)
 
 
 @dataclass(frozen=True)

@@ -80,6 +80,7 @@ class AgentEngine(EnginePhases):
         tool_failure_threshold: int = 3,
         profile_injector=None,
         profile_service=None,
+        profile_task_manager=None,
         task_tracker=None,
         department_provider: Optional[Callable[[], Iterable[str]]] = None,
     ) -> None:
@@ -106,6 +107,8 @@ class AgentEngine(EnginePhases):
         # P2 患者画像（灰度：profile_enabled=false 时两者均为 None，行为与一期完全一致）
         self.profile_injector = profile_injector
         self.profile_service = profile_service
+        # B5：受控画像后台任务管理器（无状态协作者，按调用传入 RunFinalizer）
+        self.profile_task_manager = profile_task_manager
         # Phase 5 任务生命周期持久化（P1-02，灰度：task_tracking_enabled=false
         # 时为 None，行为与 Phase 4 完全一致）。追踪失败绝不打断对话 ——
         # 追踪是可观测性，不是业务依赖。

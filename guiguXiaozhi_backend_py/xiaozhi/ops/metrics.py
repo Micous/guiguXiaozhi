@@ -71,6 +71,18 @@ DEFAULT_COUNTERS = (
     "memory_save_not_persisted_total",
     # B4：读历史时发现未完成 Turn（只有 user 没有 assistant 等）的次数
     "memory_incomplete_turn_total",
+    # B5：受控画像后台任务（并发上限 / 超时 / 异常 / 拒绝）
+    "profile_task_submitted_total",
+    "profile_task_completed_total",
+    "profile_task_failed_total",
+    "profile_task_timeout_total",
+    "profile_task_rejected_total",
+    # B5：画像可信身份 fail-closed 拦截（无服务端绑定 key / 删除 tombstone active）
+    "profile_inject_blocked_total",
+    "profile_extract_blocked_total",
+    # B5：画像删除任务完成 / 失败（向量删除失败不计完成）
+    "profile_forget_completed_total",
+    "profile_forget_failed_total",
 )
 
 

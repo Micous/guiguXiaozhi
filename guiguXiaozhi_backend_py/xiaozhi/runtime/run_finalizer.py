@@ -14,9 +14,10 @@
 
 跨文件依赖的处理：三个阶段的全部运行时依赖（``metrics`` / ``persister`` /
 ``conversation_store`` / ``profile_service`` / ``memory_service`` /
-``task_tracker``）都由 ``EnginePhases`` 的委托壳**按每次调用传入**，协作者
-实例本身不保存任何请求级状态（与 ModelRunner / LoopController /
-ToolCoordinator 一致），因此构造后替换引擎依赖的既有装配与单测方式继续生效。
+``profile_task_manager`` / ``task_tracker``）都由 ``EnginePhases`` 的委托壳
+**按每次调用传入**，协作者实例本身不保存任何请求级状态（与 ModelRunner /
+LoopController / ToolCoordinator 一致），因此构造后替换引擎依赖的既有装配与
+单测方式继续生效。
 
 终态语义（B3-3 定死，本批只平移不改语义）：``finalize`` 的第一个参数
 ``outcome`` 是 Run 级事实（``completed`` / ``cancelled`` / ``error`` /
@@ -48,6 +49,7 @@ from xiaozhi.core.event import (
 from xiaozhi.core.message import Message
 from xiaozhi.memory.service import MemoryService
 from xiaozhi.ops.bounded_io import run_sync_io_protected
+from xiaozhi.profile.tasks import ProfileTaskManager
 from xiaozhi.reliability.tracing import trace_span
 from xiaozhi.runtime.response_gate import curate_final_reply
 from xiaozhi.runtime.state import TurnState
@@ -55,6 +57,9 @@ from xiaozhi.runtime.state import TurnState
 logger = logging.getLogger(__name__)
 
 _DEFAULT_MEMORY_SERVICE = MemoryService()
+# B5：即使测试/独立调用未装配 ProfileTaskManager，也走受控默认管理器，
+# 不再出现无主 asyncio.create_task fire-and-forget。
+_DEFAULT_PROFILE_TASK_MANAGER = ProfileTaskManager()
 
 
 def terminal_status(
@@ -147,6 +152,7 @@ class RunFinalizer:
         profile_service,
         memory_service=None,
         metrics=None,
+        profile_task_manager=None,
     ) -> AsyncIterator[Event]:
         """落库（失败不阻断，组装逻辑见 runtime/persister.py）+ 画像抽取钩子。
 
@@ -196,13 +202,18 @@ class RunFinalizer:
                         },
                     )
                     return
-                # ---- 画像抽取（P2-M6，fire-and-forget）----
-                # 落库成功后才触发；失败只记日志，绝不影响本轮响应。
+                # ---- 画像抽取（B5：受控后台任务，不再是无主 create_task）----
+                # 落库成功后才提交；在请求 task 内创建包装任务以继承可信
+                # profile_key contextvar；失败/超时/拒绝由管理器统一记录。
                 if profile_service is not None:
-                    asyncio.get_running_loop().create_task(
+                    task_manager = (
+                        profile_task_manager or _DEFAULT_PROFILE_TASK_MANAGER
+                    )
+                    task_manager.submit(
                         profile_service.maybe_extract(
                             user_input, new_messages, trace_id=trace_id
-                        )
+                        ),
+                        name="profile_extract",
                     )
             except Exception as exc:
                 write_span.set_error(f"{type(exc).__name__}: {exc}")

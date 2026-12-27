@@ -204,6 +204,13 @@ class Settings(BaseSettings):
     profile_extract_interval_turns: int = 6
     # Fernet 密钥；开启画像时必填，缺失则画像模块整体禁用（敏感字段必须密文落库）
     profile_secret_key: str = ""
+    # B5：HMAC 派生 user_key 的服务端密钥；留空时回落 profile_secret_key。
+    # 无密钥时 fail-closed（绝不退回裸 SHA-256 / 裸身份证号）。
+    profile_key_hmac_secret: str = ""
+    # B5：画像抽取受控后台任务管理器（并发上限 / 超时 / 队列长度 / 停机收尾）
+    profile_task_max_concurrency: int = 2
+    profile_task_timeout_seconds: float = 30.0
+    profile_task_max_pending: int = 64
 
     # ---------- 预约敏感字段保护（Phase 8-B / 审计 P0-06，灰度默认关）----------
     # true ：身份证号以 enc:v1:<fernet> 密文落 id_card，查重/唯一约束改用

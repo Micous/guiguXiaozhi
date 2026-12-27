@@ -32,8 +32,11 @@ from xiaozhi.ops.bounded_io import (
 from xiaozhi.ops.lifecycle import GracefulShutdown, HealthChecker, RateLimiter
 from xiaozhi.ops.metrics import MetricsCollector
 from xiaozhi.ops.redis_limiter import RateLimitBackendError, build_rate_limiter
+from xiaozhi.profile.identity import MySQLProfileBinding, ProfileKeyResolver
 from xiaozhi.profile.service import ProfileService
 from xiaozhi.profile.store import FactCipher, MySQLProfileRepository, ProfileDisabledError
+from xiaozhi.profile.tasks import ProfileTaskManager
+from xiaozhi.profile.tombstone import MySQLProfileTombstoneStore, ProfileTombstoneStore
 from xiaozhi.profile.injector import ProfileInjector
 from xiaozhi.profile.vector import MilvusProfileVectorStore
 from xiaozhi.reliability.logging import configure_logging
@@ -107,6 +110,9 @@ class Application:
     shutdown: GracefulShutdown
     # P2 患者画像（灰度：profile_enabled=false 时为 None）
     profile_service: Optional[ProfileService] = None
+    # B5：可信 profile key 绑定解析 + 受控画像后台任务管理器
+    profile_binding: Optional[ProfileKeyResolver] = None
+    profile_tasks: Optional[ProfileTaskManager] = None
     # P1 认证与会话归属（灰度：auth_enabled=false 时为 None）
     token_service: Optional[TokenService] = None
     session_access: Optional[SessionAccess] = None
@@ -122,6 +128,11 @@ class Application:
         await self.chat_model.aclose()
         await self.embedding_model.aclose()
         await self.conversation_store.close()
+        # B5：画像后台任务在停机时排空（超时取消，避免无主任务残留）
+        if self.profile_tasks is not None:
+            await self.profile_tasks.shutdown(
+                wait_seconds=self.settings.io_drain_timeout_seconds
+            )
         if self.local_his_server is not None:
             self.local_his_server.stop()
         self.audit.close()
@@ -745,6 +756,8 @@ async def get_application(settings: Optional[Settings] = None) -> Application:
     # ProfileDisabledError（缺 PROFILE_SECRET_KEY 等）：禁用 + 告警，不阻止启动。
     profile_injector = None
     profile_service: Optional[ProfileService] = None
+    profile_binding: Optional[ProfileKeyResolver] = None
+    profile_tasks: Optional[ProfileTaskManager] = None
     if settings.profile_enabled:
         try:
             cipher = FactCipher(settings.profile_secret_key)
@@ -755,10 +768,31 @@ async def get_application(settings: Optional[Settings] = None) -> Application:
                 settings.mysql_password,
                 settings.mysql_database,
             )
+            profile_tombstone: ProfileTombstoneStore = MySQLProfileTombstoneStore(
+                settings.mysql_host,
+                settings.mysql_port,
+                settings.mysql_user,
+                settings.mysql_password,
+                settings.mysql_database,
+            )
+            # B5：服务端绑定表（默认空表 = 所有主体 fail-closed，绝不从聊天文本取身份）
+            profile_binding = MySQLProfileBinding(
+                settings.mysql_host,
+                settings.mysql_port,
+                settings.mysql_user,
+                settings.mysql_password,
+                settings.mysql_database,
+            )
             profile_vector = MilvusProfileVectorStore(
                 milvus_uri=settings.milvus_uri,
                 embed_fn=embedding_model.embed,
                 dimension=len(await embedding_model.embed("dim")),
+            )
+            profile_tasks = ProfileTaskManager(
+                max_concurrency=settings.profile_task_max_concurrency,
+                timeout_seconds=settings.profile_task_timeout_seconds,
+                max_pending=settings.profile_task_max_pending,
+                metrics=metrics,
             )
 
             async def _extract_llm(prompt: str) -> str:
@@ -771,12 +805,16 @@ async def get_application(settings: Optional[Settings] = None) -> Application:
                 llm_fn=_extract_llm,
                 vector_store=profile_vector,
                 extract_interval_turns=settings.profile_extract_interval_turns,
+                tombstone=profile_tombstone,
+                metrics=metrics,
             )
             profile_injector = ProfileInjector(
                 repository=profile_repository,
                 vector_store=profile_vector,
+                tombstone=profile_tombstone,
+                metrics=metrics,
             )
-            logger.info("患者画像已启用（profile_enabled=true）")
+            logger.info("患者画像已启用（profile_enabled=true，B5 可信身份 + 受控任务）")
         except ProfileDisabledError as exc:
             logger.warning("患者画像禁用：%s", exc)
         except Exception as exc:
@@ -810,6 +848,7 @@ async def get_application(settings: Optional[Settings] = None) -> Application:
         tool_failure_threshold=settings.tool_failure_threshold,
         profile_injector=profile_injector,
         profile_service=profile_service,
+        profile_task_manager=profile_tasks,
         task_tracker=task_tracker,
         # 院方权威科室名单仍只有 HIS 一份；注入 provider 而非启动时快照，
         # HIS 主档刷新后守卫无需重启即可生效。
@@ -837,6 +876,8 @@ async def get_application(settings: Optional[Settings] = None) -> Application:
         local_his_server=local_his_server,
         shutdown=shutdown,
         profile_service=profile_service,
+        profile_binding=profile_binding,
+        profile_tasks=profile_tasks,
         token_service=token_service,
         session_access=session_access,
         approval_service=approval_service,

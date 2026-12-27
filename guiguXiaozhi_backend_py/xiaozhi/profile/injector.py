@@ -7,8 +7,13 @@
 这类措辞会压掉工具调用率）；operation_request 请求照常注入
 （挂号时过敏史恰恰最有用）。
 
-合规红线：注入文本**永不包含完整身份证号**（脱敏为 6101…2831）；
-超过 180 天未被引用的事实不再注入。
+合规红线（B5 加固）：
+  * **身份只来自服务端可信绑定**：不再从用户输入或历史文本里找身份证号
+    决定检索对象；``build_segment`` 接收可信 ``profile_key``（或由请求级
+    contextvar 提供），没有可信 key 一律 fail-closed 返回空串；
+  * 删除 tombstone 处于 active 期间，禁止旧 MySQL / 向量事实再次注入；
+  * 注入文本**永不包含完整身份证号**（脱敏为 6101…2831）；
+  * 超过 180 天未被引用的事实不再注入。
 """
 
 from __future__ import annotations
@@ -17,10 +22,11 @@ import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import List, Optional, Sequence
+from typing import Any, List, Optional, Sequence
 
-from xiaozhi.profile.extractor import _ID_CARD_RE
+from xiaozhi.profile.identity import current_profile_key
 from xiaozhi.profile.store import ProfileRepository, StoredFact
+from xiaozhi.profile.tombstone import ProfileTombstoneStore
 from xiaozhi.profile.vector import ProfileVectorStore
 
 logger = logging.getLogger(__name__)
@@ -64,31 +70,37 @@ class ProfileInjector:
 
     repository: Optional[ProfileRepository] = None
     vector_store: Optional[ProfileVectorStore] = None
+    # B5：删除 tombstone 存在且 active 时禁止注入旧事实
+    tombstone: Optional[ProfileTombstoneStore] = None
+    metrics: Any = None
 
-    def find_user_key(self, user_input: str, history: Sequence) -> str:
-        """从当前输入+历史里找身份证号 → user_key（无身份证号不建画像）。"""
-        for text in [user_input] + [
-            str(getattr(m, "content", "") or "") for m in reversed(list(history or []))
-        ]:
-            match = _ID_CARD_RE.search(text or "")
-            if match and len(match.group(0)) in (15, 18):
-                from xiaozhi.profile.store import derive_user_key
+    async def build_segment(
+        self,
+        user_input: str,
+        history: Sequence = (),
+        *,
+        profile_key: Optional[str] = None,
+    ) -> str:
+        """合成注入段；无可信 key / 删除中 / 任何失败都返回空串（fail-closed）。
 
-                return derive_user_key(match.group(0))
-        return ""
-
-    async def build_segment(self, user_input: str, history: Sequence = ()) -> str:
-        """合成注入段；任何失败都返回空串（画像只锦上添花，绝不添乱）。"""
+        ``profile_key`` 只能来自服务端已验证的绑定（显式传入或请求级
+        contextvar）；``history`` 仅保留兼容签名，绝不用于找身份证号。
+        """
         if self.repository is None:
             return ""
+        key = str(profile_key or current_profile_key() or "")
+        if not key:
+            if self.metrics is not None:
+                self.metrics.inc("profile_inject_blocked_total")
+            return ""
+        if self.tombstone is not None and self.tombstone.is_active(key):
+            if self.metrics is not None:
+                self.metrics.inc("profile_inject_blocked_total")
+            return ""
         try:
-            user_key = self.find_user_key(user_input, history)
-            if not user_key:
-                return ""
-
             lines: List[str] = []
             # 精确事实（MySQL）：脱敏后陈述
-            facts: List[StoredFact] = self.repository.get_all(user_key)
+            facts: List[StoredFact] = self.repository.get_all(key)
             now = datetime.now(timezone.utc)
             for fact in facts:
                 if not self._is_fresh(fact, now):
@@ -103,7 +115,7 @@ class ProfileInjector:
 
             # 模糊事实（向量）：当前对话语义相关的 top-3
             if self.vector_store is not None:
-                hits = await self.vector_store.search(user_input, user_key, top_k=3)
+                hits = await self.vector_store.search(user_input, key, top_k=3)
                 for hit in hits:
                     if hit.score < 0.3:
                         continue

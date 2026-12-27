@@ -53,8 +53,15 @@ class ProfileVectorStore(ABC):
         """当前对话语义 top-N + user_key 过滤（绝不出此用户的画像）"""
 
     async def delete_user(self, user_key: str) -> int:
-        """"忘记我"：删除该用户全部向量事实（默认无操作，实现按需覆盖）。"""
-        return 0
+        """"忘记我"：删除该用户全部向量事实，返回删除条数（-1 表示已执行但无条数）。
+
+        B5：不再默认静默返回 0 —— 未实现删除能力的向量存储必须显式报错，
+        由 ``ProfileService`` 把 tombstone 置为 FAILED（fail-closed），
+        绝不假装删除完成。
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} 未实现向量删除，画像删除不能确认完成"
+        )
 
 
 class InMemoryProfileVectorStore(ProfileVectorStore):
@@ -171,11 +178,8 @@ class MilvusProfileVectorStore(ProfileVectorStore):
         return hits
 
     async def delete_user(self, user_key: str) -> int:
-        try:
-            self._client.delete(self._collection, filter=f'user_key == "{user_key}"')
-        except Exception as exc:
-            logger.warning("画像向量删除失败：user_key=%s %s", user_key, exc)
-            return 0
+        """删除该用户全部向量事实；失败必须抛出，由 tombstone 记录并保持未完成。"""
+        self._client.delete(self._collection, filter=f'user_key == "{user_key}"')
         return -1  # Milvus delete 不返回条数，用 -1 表示已执行
 
 

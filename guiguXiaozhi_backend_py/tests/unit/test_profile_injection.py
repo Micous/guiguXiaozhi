@@ -1,15 +1,17 @@
-"""P2-M4/M5 测试：画像注入路径 + 三条合规红线。
+"""P2-M4/M5 + B5 测试：画像注入路径 + 合规红线。
 
 M4（注入）：
-  * 注入段脱敏、TTL、预算截断、无身份证号返回空；
+  * 注入段脱敏、TTL、预算截断、无可信 key 返回空；
   * engine 把 build_segment 的结果传给 ContextAssembler.assemble(profile=...)；
-  * engine 落库成功后 fire-and-forget 调用 ProfileService.maybe_extract。
+  * engine 落库成功后经 ProfileTaskManager 受控调度 ProfileService.maybe_extract。
 
-M5（红线，一条都不能破）：
+M5 / B5（红线，一条都不能破）：
   1. 画像不参与预约链路——appointment_tools / appointment_repo 源码零 profile 引用
      （find_duplicate 等重复判断只看预约表本身）；
   2. 注入文本永不包含完整身份证号（脱敏为 6101…2831 形态）；
-  3. profile_enabled=false（即 engine 收到 None 组件）行为与一期完全一致。
+  3. profile_enabled=false（即 engine 收到 None 组件）行为与一期完全一致；
+  4. 画像身份只来自服务端可信绑定（HMAC 派生），聊天文本里的身份证号不能
+     决定检索对象；无 key / 删除 tombstone active 一律 fail-closed。
 """
 
 from __future__ import annotations
@@ -54,7 +56,7 @@ from test_engine_reliability import (  # noqa: E402
 
 SECRET = Fernet.generate_key().decode()
 ID_CARD = "610121199401032831"  # 过 GB 11643 校验位的测试号
-USER_KEY = derive_user_key(ID_CARD)
+USER_KEY = derive_user_key(ID_CARD, secret=SECRET)
 
 
 def make_cipher_repo():
@@ -83,7 +85,7 @@ async def test_segment_contains_facts_and_masks_sensitive():
         cipher,
     )
     injector = ProfileInjector(repository=repo)
-    segment = await injector.build_segment(f"我是{ID_CARD}，帮我预约", [])
+    segment = await injector.build_segment(f"我是{ID_CARD}，帮我预约", [], profile_key=USER_KEY)
     assert "过敏史：青霉素" in segment
     assert ID_CARD not in segment  # 红线：完整号码不进上下文
 
@@ -102,7 +104,7 @@ async def test_ttl_stale_fact_not_injected():
     )
     repo._data[USER_KEY] = {"allergy": stale, "chronic_disease": fresh}
     injector = ProfileInjector(repository=repo)
-    segment = await injector.build_segment(ID_CARD, [])
+    segment = await injector.build_segment(ID_CARD, [], profile_key=USER_KEY)
     assert "高血压" in segment
     assert "青霉素" not in segment  # 180 天 TTL：过期事实不再注入
 
@@ -116,7 +118,7 @@ async def test_budget_hard_truncation():
             cipher,
         )
     injector = ProfileInjector(repository=repo)
-    segment = await injector.build_segment(ID_CARD, [])
+    segment = await injector.build_segment(ID_CARD, [], profile_key=USER_KEY)
     assert len(segment) <= PROFILE_MAX_CHARS + 1  # 截断 + 句号，宁缺勿滥
 
 
@@ -125,12 +127,12 @@ async def test_no_user_key_returns_empty():
     repo.upsert(USER_KEY, FactEntry(key="allergy", value="青霉素", confidence=0.9), cipher)
     injector = ProfileInjector(repository=repo)
     # 输入与历史都没有身份证号 → 不注入任何画像（红线：无号码不建/不用画像）
-    assert await injector.build_segment("帮我预约神经内科", []) == ""
+    assert await injector.build_segment("帮我预约神经内科", []) == ""  # 无可信 key → fail-closed
 
 
 async def test_repository_none_degrades_to_empty():
     injector = ProfileInjector(repository=None)
-    assert await injector.build_segment(ID_CARD, []) == ""
+    assert await injector.build_segment(ID_CARD, [], profile_key=USER_KEY) == ""
 
 
 # ---------- M4：engine 接线 ----------
@@ -250,7 +252,7 @@ async def test_redline_injection_never_carries_full_id_card():
     ]:
         repo.upsert(USER_KEY, FactEntry(key="symptom", value=value, confidence=0.9), cipher)
     injector = ProfileInjector(repository=repo)
-    segment = await injector.build_segment(ID_CARD, [])
+    segment = await injector.build_segment(ID_CARD, [], profile_key=USER_KEY)
     assert ID_CARD not in segment
     assert "110105491001001" not in segment
     assert "6101…2831" in segment  # 只以脱敏形态出现

@@ -33,13 +33,23 @@ SECRET = Fernet.generate_key().decode()
 
 
 def test_user_key_derivation_stable_and_anonymous():
-    k1 = derive_user_key("610121199401032831")
-    k2 = derive_user_key(" 610121199401032831 ")  # 前后空白不影响
-    k3 = derive_user_key("610121199401032832")
+    k1 = derive_user_key("610121199401032831", secret=SECRET)
+    k2 = derive_user_key(" 610121199401032831 ", secret=SECRET)  # 前后空白不影响
+    k3 = derive_user_key("610121199401032832", secret=SECRET)
+    k4 = derive_user_key("610121199401032831", secret=SECRET + "-other")
     assert k1 == k2
     assert len(k1) == 16
     assert k1 != k3
+    assert k1 != k4  # 密钥参与派生，不可离线彩虹表反推
     assert "610121" not in k1  # 派生值不泄漏身份证片段
+
+
+def test_user_key_derivation_fail_closed():
+    """无密钥 / 空标识 → ProfileDisabledError，禁止裸 SHA-256 降级。"""
+    with pytest.raises(ProfileDisabledError):
+        derive_user_key("610121199401032831", secret="")
+    with pytest.raises(ProfileDisabledError):
+        derive_user_key("  ", secret=SECRET)
 
 
 # ---------- M2：覆盖式更新（覆盖即遗忘） ----------
