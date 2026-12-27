@@ -79,6 +79,7 @@ from xiaozhi.tools.appointment_tools import (
     QueryDoctorsTool,
     QuerySlotTool,
 )
+from xiaozhi.tools.contracts import ensure_tool_contracts
 from xiaozhi.tools.registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
@@ -654,6 +655,9 @@ async def get_application(settings: Optional[Settings] = None) -> Application:
             CancelAppointmentTool(repository, slot_service, doctor_service),
         ]
     )
+    # B6：注册期契约校验 + 写工具清单派生一致性 —— 无论审批开关与否都 fail-fast
+    write_tool_names = ensure_tool_contracts(tool_registry)
+    logger.info("工具契约校验通过：共 %d 个工具，写工具 %s", len(tool_registry), sorted(write_tool_names))
 
     # ---- 健康检查 ----
     health = HealthChecker()
@@ -713,15 +717,10 @@ async def get_application(settings: Optional[Settings] = None) -> Application:
         permission_engine.register_tool_default(definition.name, definition.risk_level)
 
     # ---- 审批闭环（Phase 2，灰度默认关）----
-    # 开启时先做**注册期契约体检**，再确保 MySQL 表就绪；任何失败直接抛错，
-    # 绝不「禁用 + 告警」静默降级成无审批放行（画像 alias 坑的教训）。
+    # 契约体检已在工具注册后无条件执行（ensure_tool_contracts）；此处只确保
+    # MySQL 表就绪，任何失败直接抛错，绝不静默降级成无审批放行。
     approval_service: Optional[ApprovalService] = None
     if settings.approval_enabled:
-        problems = tool_registry.validate_contracts()
-        if problems:
-            raise ProductionConfigError(
-                "审批已开启但工具契约不合规，拒绝启动：\n  - " + "\n  - ".join(problems)
-            )
         approval_repo = MySQLApprovalRepository(
             settings.mysql_host,
             settings.mysql_port,

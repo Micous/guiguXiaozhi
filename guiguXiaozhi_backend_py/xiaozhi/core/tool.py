@@ -21,6 +21,15 @@ class RiskLevel(str, Enum):
     DESTRUCTIVE = "destructive" # 删除类，需最高等级控制
 
 
+class ToolContractError(ValueError):
+    """工具契约非法 —— 注册期 fail-fast，绝不让执行器在运行时猜副作用。"""
+
+
+EFFECTS = frozenset({"read_only", "write"})
+RETRY_POLICIES = frozenset({"never", "safe_idempotent", "query_before_retry"})
+PARAM_TYPES = frozenset({"string", "integer", "number", "boolean", "array", "object"})
+
+
 @dataclass
 class ToolResult:
     """工具执行结果"""
@@ -91,20 +100,21 @@ class ToolDefinition:
     retry_policy: str = "never"  # never | safe_idempotent | query_before_retry
 
     def __post_init__(self) -> None:
+        # 第一道：构造期基础字段校验（拒绝未知风险/副作用/重试策略）
+        if not isinstance(self.risk_level, RiskLevel):
+            raise ToolContractError(f"工具 {self.name} 的 risk_level 未知：{self.risk_level!r}")
         if not self.effect:
             self.effect = (
                 "read_only" if self.risk_level == RiskLevel.READ_ONLY else "write"
             )
-        if self.effect not in ("read_only", "write"):
-            raise ValueError(f"工具 {self.name} 的 effect 非法：{self.effect!r}")
-        if not isinstance(self.risk_level, RiskLevel):
-            raise ValueError(f"工具 {self.name} 的 risk_level 未知：{self.risk_level!r}")
-        if self.retry_policy not in ("never", "safe_idempotent", "query_before_retry"):
-            raise ValueError(f"工具 {self.name} 的 retry_policy 非法：{self.retry_policy!r}")
+        if self.effect not in EFFECTS:
+            raise ToolContractError(f"工具 {self.name} 的 effect 非法：{self.effect!r}")
+        if self.retry_policy not in RETRY_POLICIES:
+            raise ToolContractError(f"工具 {self.name} 的 retry_policy 非法：{self.retry_policy!r}")
 
     @property
     def is_write(self) -> bool:
-        """是否会产生业务副作用（写库/删除）—— 审批门控的唯一判据"""
+        """是否会产生业务副作用（写库/删除）—— 审批门控与 STARTED 账本的唯一判据"""
         return self.effect == "write"
 
     @property
@@ -113,19 +123,63 @@ class ToolDefinition:
         return self.permissions_required
 
     def validate_contract(self) -> Optional[str]:
-        """注册期契约体检：未声明/未知风险与副作用 → 返回拒绝原因。
+        """注册期契约体检：返回第一个拒绝原因，全部合规返回 None。
 
-        只做「能不能安全判定」的检查，不强制写工具一律需要审批 —— 审批是否需要
-        由审批开关 + ``approval_required`` 显式决定，便于灰度与只读工具平滑接入。
+        检查「能不能安全判定」以及「字段之间是否自相矛盾」：
+          * ``effect`` 与 ``risk_level`` 必须一致；
+          * 写工具必须声明幂等策略，且不得声明 ``safe_idempotent`` 盲目重试
+            （结果未知时必须 ``never`` 或 ``query_before_retry``）；
+          * 只读工具不得要求审批 / 声明幂等 / 声明 ``query_before_retry``；
+          * 超时、参数 schema、权限清单、结果 schema 均需结构合法。
+
+        不强制写工具一律 ``approval_required=True`` —— 审批是否需要由审批开关 +
+        ``approval_required`` 显式决定，便于灰度与只读工具平滑接入。
         """
         if not self.name or not self.description:
             return "工具名或描述为空"
         if not isinstance(self.risk_level, RiskLevel):
             return "未知风险级别"
-        if self.effect not in ("read_only", "write"):
+        if self.effect not in EFFECTS:
             return "未知副作用类型"
-        if self.is_write and not self.idempotency_required:
-            return "写工具未声明幂等策略"
+        if self.risk_level == RiskLevel.READ_ONLY and self.effect != "read_only":
+            return "风险等级与副作用冲突：只读风险不能声明 write 副作用"
+        if self.risk_level != RiskLevel.READ_ONLY and self.effect != "write":
+            return "风险等级与副作用冲突：写/删除风险不能声明 read_only 副作用"
+        if self.retry_policy not in RETRY_POLICIES:
+            return "未知重试策略"
+        if not isinstance(self.timeout_seconds, (int, float)) or isinstance(self.timeout_seconds, bool) or self.timeout_seconds <= 0:
+            return "工具超时时间必须为正数"
+        if not isinstance(self.parameters, (list, tuple)):
+            return "参数定义必须为列表"
+        seen_params = set()
+        for param in self.parameters:
+            if not isinstance(param, ToolParameter) or not param.name:
+                return "参数定义含空名称或非法条目"
+            if param.name in seen_params:
+                return f"参数重名：{param.name}"
+            seen_params.add(param.name)
+            if param.type not in PARAM_TYPES:
+                return f"参数 {param.name} 类型非法：{param.type!r}"
+        if not isinstance(self.permissions_required, (list, tuple)) or any(
+            not isinstance(s, str) or not s.strip() for s in self.permissions_required
+        ):
+            return "权限清单必须为非空字符串列表"
+        if not isinstance(self.result_schema, dict):
+            return "结果 schema 必须为对象"
+        if self.result_schema and self.result_schema.get("type", "object") != "object":
+            return "结果 schema 必须为 object 类型"
+        if self.is_write:
+            if not self.idempotency_required:
+                return "写工具未声明幂等策略"
+            if self.retry_policy == "safe_idempotent":
+                return "写工具不得声明 safe_idempotent 盲目重试（须为 never 或 query_before_retry）"
+        else:
+            if self.approval_required:
+                return "只读工具不得声明 approval_required"
+            if self.idempotency_required:
+                return "只读工具不得声明 idempotency_required"
+            if self.retry_policy == "query_before_retry":
+                return "只读工具不得声明 query_before_retry 重试策略"
         return None
 
     @property

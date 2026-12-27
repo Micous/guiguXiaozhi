@@ -9,25 +9,37 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from xiaozhi.core.tool import Tool, ToolDefinition
+from xiaozhi.core.tool import Tool, ToolContractError, ToolDefinition
+from xiaozhi.core.write_tools import derive_write_tool_names
 
 
 class ToolRegistry:
-    """工具注册中心"""
+    """工具注册中心（B6：注册期即执行契约校验，非法工具不得入表）"""
 
     def __init__(self) -> None:
         self._tools: Dict[str, Tool] = {}
         self._definitions: Dict[str, ToolDefinition] = {}
 
-    def register(self, tool: Tool) -> None:
-        """注册工具"""
+    def register(self, tool: Tool, *, strict: bool = True) -> None:
+        """注册工具。
+
+        默认 ``strict=True``：契约体检不通过立即抛 ``ToolContractError``，
+        绝不让非法定义混进注册表、留到运行时靠执行器猜副作用。
+        ``strict=False`` 仅供契约体检测试构造非法定义后验证 ``validate_contracts``。
+        """
         definition = tool.definition()
+        if strict:
+            reason = definition.validate_contract()
+            if reason:
+                raise ToolContractError(f"{definition.name}: {reason}")
+        if definition.name in self._definitions:
+            raise ToolContractError(f"工具重名注册：{definition.name}")
         self._tools[definition.name] = tool
         self._definitions[definition.name] = definition
 
-    def register_all(self, tools: List[Tool]) -> None:
+    def register_all(self, tools: List[Tool], *, strict: bool = True) -> None:
         for tool in tools:
-            self.register(tool)
+            self.register(tool, strict=strict)
 
     def get(self, name: str) -> Optional[Tool]:
         return self._tools.get(name)
@@ -45,11 +57,15 @@ class ToolRegistry:
         """转成 Ollama /api/chat 的 tools 数组"""
         return [d.to_tool_payload() for d in self._definitions.values()]
 
-    def validate_contracts(self) -> List[str]:
-        """Phase 2：注册期契约体检，返回全部问题（组合根在审批开启时 fail-fast）。
+    def write_tool_names(self) -> frozenset:
+        """从 ``effect`` 派生写工具名集合（B6 唯一真相来源）。"""
+        return derive_write_tool_names(self._definitions.values())
 
-        不做静默降级：未知风险级别 / 未声明幂等的写工具，宁可拒绝启动也不能
-        让执行器在运行时猜「这个工具到底能不能写」。
+    def validate_contracts(self) -> List[str]:
+        """B6：注册期契约体检，返回全部问题（组合根无论审批开关都 fail-fast）。
+
+        不做静默降级：未知风险级别 / 字段冲突 / 未声明幂等的写工具，宁可拒绝
+        启动也不能让执行器在运行时猜「这个工具到底能不能写」。
         """
         problems: List[str] = []
         for name, definition in self._definitions.items():

@@ -169,7 +169,12 @@ def test_unknown_risk_level_is_rejected_at_definition_time():
         def definition(self):
             return defn
 
-    registry.register(_BadTool())  # type: ignore[arg-type]
+    # B6 起默认注册期即 fail-fast；strict=False 仅供体检测试构造非法定义
+    from xiaozhi.core.tool import ToolContractError
+
+    with pytest.raises(ToolContractError, match="未知风险级别"):
+        registry.register(_BadTool())  # type: ignore[arg-type]
+    registry.register(_BadTool(), strict=False)  # type: ignore[arg-type]
     assert any("未知风险级别" in p for p in registry.validate_contracts())
 
 

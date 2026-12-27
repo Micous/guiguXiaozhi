@@ -591,6 +591,12 @@ async def list_tools(request: Request):
                 "parameters": d.input_schema,
                 "risk_level": d.risk_level.value,
                 "permissions_required": d.permissions_required,
+                # B6：把生效中的执行契约暴露给运维核对（与注册期体检同一来源）
+                "effect": d.effect,
+                "approval_required": d.approval_required,
+                "idempotency_required": d.idempotency_required,
+                "retry_policy": d.retry_policy,
+                "timeout_seconds": d.timeout_seconds,
             }
             for d in container.tool_registry.list_definitions()
         ]
