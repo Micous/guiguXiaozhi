@@ -24,7 +24,7 @@ from xiaozhi.core.event import AgentEndEvent, AgentStartEvent, Event
 from xiaozhi.core.message import Role, ToolCall, Message
 from xiaozhi.memory.context import ContextAssembler
 from xiaozhi.memory.store import ConversationStore
-from xiaozhi.ops.bounded_io import run_sync_io
+from xiaozhi.ops.bounded_io import run_sync_io, run_sync_io_protected
 from xiaozhi.ops.metrics import MetricsCollector
 from xiaozhi.reliability.resilience import CircuitBreaker, RetryConfig
 from xiaozhi.reliability.tracing import (
@@ -189,6 +189,14 @@ class AgentEngine(EnginePhases):
         started = run_ctx.started_monotonic
         self.metrics.inc("requests_total")
 
+        # B3-3：每次 Run 派生独立的 TaskTracker 绑定（共享模板只保存 repo 配置），
+        # 避免并发请求的 task_id / 终态标志互相覆盖。
+        template = self.task_tracker
+        run_tracker = None
+        if template is not None:
+            factory = getattr(template, "for_run", None)
+            run_tracker = factory() if callable(factory) else template
+
         outcome = "unknown"
         try:
             async for event in self._run_body(
@@ -201,6 +209,7 @@ class AgentEngine(EnginePhases):
                 run_ctx=run_ctx,
                 budget=budget,
                 started=started,
+                task_tracker=run_tracker,
             ):
                 yield event
             outcome = "completed"
@@ -231,6 +240,48 @@ class AgentEngine(EnginePhases):
             if outcome == "unknown":
                 run_ctx.cancellation.cancel("generator_closed")
                 self.metrics.inc("run_generator_closed_total")
+                outcome = "generator_closed"
+            # B3-3：finally 里幂等持久化终态（正常路径 _finalize 已写则 no-op）。
+            # 异常/取消路径不补发 AgentEndEvent（finally 里绝不 yield）。
+            if run_tracker is not None and getattr(run_tracker, "task_id", None):
+                fallback_status = None
+                try:
+                    if not getattr(run_tracker, "finished", False):
+                        if getattr(run_tracker, "needs_review", False):
+                            fallback_status = "NEEDS_REVIEW"
+                        elif getattr(run_tracker, "has_unknown_write", False):
+                            fallback_status = "UNKNOWN"
+                        elif outcome in ("cancelled", "generator_closed"):
+                            fallback_status = "CANCELLED"
+                        elif outcome == "error":
+                            fallback_status = "FAILED"
+                        elif outcome == "completed":
+                            fallback_status = "SUCCEEDED"
+                        else:
+                            fallback_status = "CANCELLED"
+                        # B3-3：取消收尾写入必须免疫二次取消（真机发现排队中的
+                        # 工作项会被 anyio 取消作用域再次取消 → 任务停在 RUNNING）。
+                        await run_sync_io_protected(
+                            run_tracker.finish, fallback_status
+                        )
+                except Exception:
+                    logger.warning(
+                        "run 收尾任务终态化失败：run=%s trace=%s",
+                        run_ctx.run_id,
+                        trace_id,
+                        exc_info=True,
+                    )
+                final_status = (
+                    getattr(run_tracker, "final_status", None) or fallback_status
+                )
+                if final_status == "NEEDS_REVIEW":
+                    self.metrics.inc("task_needs_review_total")
+                elif final_status == "UNKNOWN":
+                    self.metrics.inc("task_unknown_total")
+            if outcome == "completed":
+                self.metrics.inc("run_completed_total")
+            if budget.time_exceeded:
+                self.metrics.inc("run_timeout_total")
             restore_trace_id(entry_trace_id)
             self.metrics.inc("run_finished_total")
             logger.debug("run 收尾：outcome=%s budget=%s", outcome, budget.snapshot())
@@ -247,6 +298,7 @@ class AgentEngine(EnginePhases):
         run_ctx: RunContext,
         budget: ExecutionBudget,
         started: float,
+        task_tracker: Any = None,
     ) -> AsyncIterator[Event]:
         """原有编排顺序，逐字保留；B1 只把生命周期壳抽到 ``run()``。"""
         with trace_span("http.request", trace_id=trace_id) as span:
@@ -340,6 +392,8 @@ class AgentEngine(EnginePhases):
 
             # 3. 请求级跨轮状态（工具跟踪/纠正重试/文本账本的单一事实来源）
             state = self._new_turn_state(history, prep["operation_request"])
+            # B3-3：本次 Run 的独立任务追踪绑定（后续工具执行/收尾统一从这里取）
+            state.task_tracker = task_tracker
             # Phase 4：写操作模式（Response Gate 的完成态确定性门控）
             state.write_operation = bool(prep.get("write_operation"))
             # PII 真值：落库/展示用掩码，但写工具执行必须用真值
@@ -348,9 +402,9 @@ class AgentEngine(EnginePhases):
 
             # 3.5 Phase 5：任务生命周期持久化（灰度关闭时 tracker 为 None，
             #     行为与 Phase 4 完全一致）。追踪失败不打断对话。
-            if self.task_tracker is not None:
+            if task_tracker is not None:
                 task_id, execution_id = await run_sync_io(
-                    self.task_tracker.begin,
+                    task_tracker.begin,
                     subject_id=user_id,
                     session_id=memory_id,
                     idempotency_key=task_idempotency_key,

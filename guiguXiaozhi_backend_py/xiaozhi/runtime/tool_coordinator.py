@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Dict, List
 
@@ -39,6 +40,7 @@ from xiaozhi.reliability.tracing import trace_span
 from xiaozhi.runtime.appointment_guard import restore_masked_id_cards
 from xiaozhi.runtime.state import TurnState
 from xiaozhi.runtime.task_tracker import ToolStartStatus
+from xiaozhi.runtime.tool_cancellation import settle_cancelled_tool
 from xiaozhi.runtime.write_tools import WRITE_TOOL_NAMES
 from xiaozhi.security.secure_executor import ToolCall as SecureToolCall
 
@@ -114,99 +116,154 @@ class ToolCoordinator:
                 break
 
             state.tool_call_count += 1
-            yield ToolExecuteEvent(
-                trace_id=trace_id,
-                metadata={"tool_name": call.name, "tool_id": call.id},
-            )
+            tool_exec_id = None
+            start_failed = False
+            result_known = False
+            tool_result = None
+            log_context = f"trace={trace_id} tool={call.name} call={call.id}"
 
             with trace_span("tool.execute", trace_id=trace_id) as tool_span:
                 tool_span.set_attribute("tool_name", call.name)
                 tool = tool_registry.get(call.name)
 
-                # ---- B3-2：STARTED 三态 + 写操作强保证（方案 §4 规则 8）----
-                # DISABLED（灰度关闭）→ 写/只读都照常放行，事件序列不变（D1=A）；
-                # FAILED + 写工具 → 拒绝进入 Adapter，不产生副作用（核心行为变更）；
-                # FAILED + 只读 → 放行但必须留痕（D2）。
-                start = None
-                if task_tracker is not None:
-                    start = await run_sync_io(
-                        task_tracker.try_tool_started,
-                        call.id,
-                        call.name,
-                        call.arguments,
+                # B3-3：取消保护覆盖「STARTED 落库 → 执行 → 终态落库」整段。
+                # 任一 await 上被取消都不能留下 STARTED 悬挂（真机复现过：
+                # 客户端收到 tool_execute 即断开，取消落在 STARTED 的 await 上）。
+                try:
+                    # ---- B3-2：STARTED 三态 + 写操作强保证（方案 §4 规则 8）----
+                    # DISABLED（灰度关闭）→ 写/只读都照常放行，事件序列不变（D1=A）；
+                    # FAILED + 写工具 → 拒绝进入 Adapter，不产生副作用（核心行为变更）；
+                    # FAILED + 只读 → 放行但必须留痕（D2）。
+                    # 先落 STARTED 再发 tool_execute：客户端收到事件后断开时，
+                    # 记录已存在且 tool_exec_id 已知，取消收口能精确落到该记录。
+                    start = None
+                    if task_tracker is not None:
+                        start = await run_sync_io(
+                            task_tracker.try_tool_started,
+                            call.id,
+                            call.name,
+                            call.arguments,
+                        )
+                    tool_exec_id = start.tool_execution_id if start else None
+                    start_failed = bool(
+                        start and start.status is ToolStartStatus.FAILED
                     )
-                tool_exec_id = start.tool_execution_id if start else None
-                start_failed = bool(start and start.status is ToolStartStatus.FAILED)
-                if start_failed:
-                    metrics.inc("task_started_failed_total")
+                    if start_failed:
+                        metrics.inc("task_started_failed_total")
 
-                if start_failed and call.name in WRITE_TOOL_NAMES:
-                    metrics.inc("task_started_failed_write_total")
-                    tool_span.set_error("task_start_failed")
-                    logger.warning(
-                        "写工具 STARTED 落库失败，已拒绝执行：trace=%s tool=%s call=%s",
-                        trace_id,
-                        call.name,
-                        call.id,
-                    )
-                    tool_result = ToolResult.fail(
-                        f"任务追踪暂不可用，已阻止写操作【{call.name}】执行，请稍后重试。",
-                        error_type="TaskStartUnavailable",
-                    )
-                elif start_failed:
-                    logger.warning(
-                        "只读工具 STARTED 落库失败，按 D2 决策放行："
-                        "trace=%s tool=%s call=%s effect=read",
-                        trace_id,
-                        call.name,
-                        call.id,
-                    )
+                    if start_failed and call.name in WRITE_TOOL_NAMES:
+                        metrics.inc("task_started_failed_write_total")
+                        tool_span.set_error("task_start_failed")
+                        logger.warning(
+                            "写工具 STARTED 落库失败，已拒绝执行：trace=%s tool=%s call=%s",
+                            trace_id,
+                            call.name,
+                            call.id,
+                        )
+                    elif start_failed:
+                        logger.warning(
+                            "只读工具 STARTED 落库失败，按 D2 决策放行："
+                            "trace=%s tool=%s call=%s effect=read",
+                            trace_id,
+                            call.name,
+                            call.id,
+                        )
 
-                if start_failed and call.name in WRITE_TOOL_NAMES:
-                    pass  # 拒绝结果已在上面构造，直接跳到入账段
-                elif tool is None:
-                    tool_span.set_error("工具未注册")
-                    tool_result = ToolResult.fail(
-                        f"工具【{call.name}】不存在。", error_type="ToolNotFound"
-                    )
-                elif (
-                    state.failure_count(call.name)
-                    >= tool_failure_threshold
-                ):
-                    tool_span.set_attribute("circuit_open", True)
-                    tool_result = ToolResult.fail(
-                        f"工具【{call.name}】本轮连续失败多次，已暂时停用，请换一种方式回答。",
-                        error_type="ToolCircuitOpen",
-                    )
-                else:
-                    secure_call = SecureToolCall(
-                        tool_name=call.name,
-                        args=call.arguments,
-                        user_id=user_id,
+                    yield ToolExecuteEvent(
                         trace_id=trace_id,
+                        metadata={"tool_name": call.name, "tool_id": call.id},
                     )
-                    tool_result = await secure_executor.execute(secure_call, tool)
 
-                if tool_result.success:
-                    state.record_tool_success(call.name)
-                else:
-                    state.record_tool_failure(call.name, tool_result)
-                # ---- Phase 4：写工具的结构化结果单独入账 ----
-                # 完成态表述以业务服务的 ToolResult 为准（不让模型总结成败）；
-                # UNKNOWN（authoritative_status）在请求收尾时换固定文案。
-                state.record_write_result(call.name, tool_result)
+                    if start_failed and call.name in WRITE_TOOL_NAMES:
+                        # 拒绝结果直接进入入账段，不进入 Adapter
+                        tool_result = ToolResult.fail(
+                            f"任务追踪暂不可用，已阻止写操作【{call.name}】执行，请稍后重试。",
+                            error_type="TaskStartUnavailable",
+                        )
+                    elif tool is None:
+                        tool_span.set_error("工具未注册")
+                        tool_result = ToolResult.fail(
+                            f"工具【{call.name}】不存在。", error_type="ToolNotFound"
+                        )
+                    elif state.failure_count(call.name) >= tool_failure_threshold:
+                        tool_span.set_attribute("circuit_open", True)
+                        tool_result = ToolResult.fail(
+                            f"工具【{call.name}】本轮连续失败多次，已暂时停用，请换一种方式回答。",
+                            error_type="ToolCircuitOpen",
+                        )
+                    else:
+                        secure_call = SecureToolCall(
+                            tool_name=call.name,
+                            args=call.arguments,
+                            user_id=user_id,
+                            trace_id=trace_id,
+                        )
+                        tool_result = await secure_executor.execute(
+                            secure_call, tool
+                        )
+                        result_known = True
 
-                # ---- Phase 5：工具执行后落终态（写工具成功 → 副作用已提交）----
-                # 被拒绝的写操作没有任何 STARTED 记录可收尾，直接跳过。
-                if task_tracker is not None and not (
-                    start_failed and call.name in WRITE_TOOL_NAMES
-                ):
-                    await run_sync_io(
-                        task_tracker.tool_finished,
-                        tool_exec_id,
-                        call.name,
-                        success=tool_result.success,
+                    if tool_result.success:
+                        state.record_tool_success(call.name)
+                    else:
+                        state.record_tool_failure(call.name, tool_result)
+                    # ---- Phase 4：写工具的结构化结果单独入账 ----
+                    # 完成态表述以业务服务的 ToolResult 为准（不让模型总结成败）；
+                    # UNKNOWN（authoritative_status）在请求收尾时换固定文案。
+                    state.record_write_result(call.name, tool_result)
+
+                    meta = tool_result.metadata or {}
+                    authoritative_status = meta.get("authoritative_status")
+                    if (
+                        authoritative_status == "UNKNOWN"
+                        and call.name in WRITE_TOOL_NAMES
+                    ):
+                        metrics.inc("tool_unknown_total")
+                    if meta.get("audit_after_failed"):
+                        # B3-3（规则 9）：副作用已提交、审计未落盘 → 任务待核查，
+                        # 不得假装回滚；ToolResult 仍按真实执行结果返回。
+                        state.mark_needs_review("audit_after_failed")
+                        tracker_mark = getattr(task_tracker, "mark_needs_review", None)
+                        if tracker_mark is not None:
+                            await run_sync_io(tracker_mark, "audit_after_failed")
+                        tool_span.set_attribute("needs_review", True)
+                        logger.warning(
+                            "工具已执行但执行后审计失败，任务标记待核查："
+                            "trace=%s tool=%s call=%s",
+                            trace_id,
+                            call.name,
+                            call.id,
+                        )
+
+                    # ---- Phase 5：工具执行后落终态（写工具成功 → 副作用已提交）----
+                    # 被拒绝的写操作没有任何 STARTED 记录可收尾，直接跳过。
+                    if task_tracker is not None and not (
+                        start_failed and call.name in WRITE_TOOL_NAMES
+                    ):
+                        finish_kwargs: Dict[str, Any] = {
+                            "success": tool_result.success
+                        }
+                        if authoritative_status is not None:
+                            finish_kwargs["authoritative_status"] = (
+                                authoritative_status
+                            )
+                        await run_sync_io(
+                            task_tracker.tool_finished,
+                            tool_exec_id,
+                            call.name,
+                            **finish_kwargs,
+                        )
+                except asyncio.CancelledError:
+                    await settle_cancelled_tool(
+                        tracker=task_tracker,
+                        metrics=metrics,
+                        tool_exec_id=tool_exec_id,
+                        tool_name=call.name,
+                        tool_result=tool_result,
+                        result_known=result_known,
+                        log_context=log_context,
                     )
+                    raise
 
                 metrics.record_tool(call.name, tool_result.success)
                 metrics.observe(

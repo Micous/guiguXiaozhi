@@ -97,12 +97,21 @@ class SecureToolExecutor:
             )
         return None
 
-    def _audit_after_execution(self, event_type: str, **fields: Any) -> None:
-        """执行**后**的审计。此时副作用已经发生，fail-closed 无从挽回，只能留痕。"""
+    def _audit_after_execution(self, event_type: str, **fields: Any) -> bool:
+        """执行**后**的审计。此时副作用已经发生，fail-closed 无从挽回，只能留痕。
+
+        B3-3：返回是否成功。失败时调用方把 ``audit_after_failed`` 写进
+        ``ToolResult.metadata``，由 ToolCoordinator 把任务标记为待核查
+        （方案 §4 规则 9：不得假装副作用回滚）。
+        """
         try:
             self._audit(event_type, **fields)
+            return True
         except AuditWriteError as exc:
+            if self.metrics is not None:
+                self.metrics.inc("audit_after_failed_total")
             logger.error("工具已执行但审计写入失败（须对账）：%s", exc)
+            return False
 
     async def execute(self, tool_call: ToolCall, tool: Tool) -> ToolResult:
         """执行一次工具调用（四层安全流 + Phase 2 审批门控）"""
@@ -233,7 +242,7 @@ class SecureToolExecutor:
             result = ToolResult.fail(
                 f"工具执行异常：{type(exc).__name__}: {exc}", error_type="ToolExecutionError"
             )
-        self._audit_after_execution(
+        audit_after_ok = self._audit_after_execution(
             "tool_execution",
             tool_name=tool_call.tool_name,
             user_id=tool_call.user_id,
@@ -243,6 +252,10 @@ class SecureToolExecutor:
             duration_ms=round(result.execution_time * 1000, 2),
             result_preview=result.content[:200],
         )
+        if not audit_after_ok:
+            # 副作用可能已提交，不能伪装成失败/回滚；把「待核查」事实带给上层。
+            result.metadata = dict(result.metadata or {})
+            result.metadata["audit_after_failed"] = True
         return result
 
     def _approval_gate(

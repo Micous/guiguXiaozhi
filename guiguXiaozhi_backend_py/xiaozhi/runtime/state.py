@@ -95,6 +95,12 @@ class TurnState:
     # ---- Phase 5 任务生命周期持久化（task_tracker 装配时由 run() 填写）----
     task_id: Optional[str] = None
     execution_id: Optional[str] = None
+    # B3-3：本次 Run 独立的 TaskTracker 绑定（run() 派生，避免并发请求共用
+    # 单例 tracker 的 task_id / 终态标志互相覆盖）；不参与落库。
+    task_tracker: Any = None
+    # B3-3：待核查事实（如执行后审计失败：副作用已提交，不得假装回滚）
+    needs_review: bool = False
+    needs_review_reasons: List[str] = field(default_factory=list)
 
     # ---- 查询能力 ----
 
@@ -164,6 +170,16 @@ class TurnState:
         return any(
             r.get("authoritative_status") == "UNKNOWN" for r in self.write_results
         )
+
+    def mark_needs_review(self, reason: str) -> None:
+        """登记「需人工/对账核查」事实（B3-3，执行后审计失败等）。
+
+        副作用已经发生，不能通过改状态假装回滚；由收尾把任务落为
+        ``NEEDS_REVIEW`` 并告警。
+        """
+        self.needs_review = True
+        if reason and reason not in self.needs_review_reasons:
+            self.needs_review_reasons.append(reason)
 
     @property
     def write_executed_success(self) -> bool:

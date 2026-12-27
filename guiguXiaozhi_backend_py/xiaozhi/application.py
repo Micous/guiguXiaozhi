@@ -385,10 +385,16 @@ async def get_application(settings: Optional[Settings] = None) -> Application:
         report = await run_sync_io(
             task_repo.recover_stale, settings.task_stale_after_seconds
         )
-        if report.interrupted_executions or report.unknown_tool_executions:
+        if (
+            report.interrupted_executions
+            or report.unknown_tool_executions
+            or report.interrupted_tool_executions
+        ):
             logger.warning(
-                "崩溃恢复扫描：中断执行 %d 个、待核实工具执行 %d 个（UNKNOWN 须查业务事实，勿重试）",
+                "崩溃恢复扫描：中断执行 %d 个、中断只读工具 %d 个、"
+                "待核实写工具 %d 个（UNKNOWN 须查业务事实，勿重试）",
                 len(report.interrupted_executions),
+                len(report.interrupted_tool_executions),
                 len(report.unknown_tool_executions),
             )
         task_tracker = TaskTracker(task_repo, model_id=settings.ollama_chat_model)

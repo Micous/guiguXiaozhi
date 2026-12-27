@@ -56,6 +56,16 @@ DEFAULT_COUNTERS = (
     "task_started_failed_total",
     # B3-2：其中**写工具**被拒绝进入执行阶段的次数（规则 8 强保证生效次数）
     "task_started_failed_write_total",
+    # B3-3：Run 终态 outcome（与 run_cancelled_total / run_unhandled_error_total 并列）
+    "run_completed_total",
+    "run_timeout_total",
+    # B3-3：任务终态待对账 / 待核查（写工具 UNKNOWN、执行后审计失败）
+    "task_unknown_total",
+    "task_needs_review_total",
+    # B3-3：工具执行结果不确定（工具返回 UNKNOWN 或写工具执行中被取消）
+    "tool_unknown_total",
+    # B3-3：工具已执行但执行后审计写入失败（副作用已发生，须对账）
+    "audit_after_failed_total",
 )
 
 

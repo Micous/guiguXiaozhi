@@ -30,7 +30,7 @@ import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Dict, Optional, TypeVar
+from typing import Any, Callable, Dict, Optional, Tuple, TypeVar
 
 logger = logging.getLogger(__name__)
 
@@ -264,6 +264,36 @@ async def run_sync_io(fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
     ``contextvars`` 由执行器负责传播。
     """
     return await get_bounded_io().run(fn, *args, **kwargs)
+
+
+# 取消免疫收尾写入的后台任务引用（防止任务被 GC；完成后自动移除）
+_PROTECTED_PENDING: set = set()
+
+
+async def run_sync_io_protected(
+    fn: Callable[..., T], /, *args: Any, **kwargs: Any
+) -> Tuple[bool, Optional[T]]:
+    """取消免疫的同步 IO：用于「取消/故障收尾」必须落库的终态写入。
+
+    背景（B3-3 真机发现）：在 Starlette/anyio 的取消作用域里直接
+    ``await run_sync_io(...)``，排队中的工作项会被再次取消（甚至还没进线程池
+    就被取消），导致任务终态停留在 ``RUNNING``、工具终态停留在 ``STARTED``。
+
+    本入口把写入包成独立 Task 再 ``asyncio.shield``：调用方被取消时只放弃等待，
+    后台任务继续跑完并把终态写进库。返回 ``(done, result)``：
+
+    * 正常完成 → ``(True, 返回值)``；
+    * 调用方被取消 → ``(False, None)``，写入仍在后台完成；
+    * ``fn`` 自身抛异常 → 原样抛出（终态写入方内部均已吞掉仓储异常）。
+    """
+    task = asyncio.ensure_future(run_sync_io(fn, *args, **kwargs))
+    _PROTECTED_PENDING.add(task)
+    task.add_done_callback(_PROTECTED_PENDING.discard)
+    try:
+        result = await asyncio.shield(task)
+        return True, result
+    except asyncio.CancelledError:
+        return False, None
 
 
 def reset_bounded_io() -> None:

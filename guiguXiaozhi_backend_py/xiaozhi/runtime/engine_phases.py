@@ -32,13 +32,14 @@ from xiaozhi.core.event import (
 from xiaozhi.core.message import Message, ToolCall
 from xiaozhi.core.tool import ToolResult
 from xiaozhi.models.quality import booking_executed_in_history, corrective_prompt
-from xiaozhi.ops.bounded_io import run_sync_io
+from xiaozhi.ops.bounded_io import run_sync_io, run_sync_io_protected
 from xiaozhi.reliability.resilience import degraded_reply
 from xiaozhi.runtime.approval_execution import approved_operation_reply
 from xiaozhi.runtime.engine_helpers import _last_assistant_text
 from xiaozhi.reliability.tracing import trace_span
 from xiaozhi.runtime.intent import GREETING_REPLY, should_inject_knowledge
 from xiaozhi.runtime.task_tracker import ToolStartStatus
+from xiaozhi.runtime.tool_cancellation import settle_cancelled_tool
 from xiaozhi.runtime.write_tools import WRITE_TOOL_NAMES
 from xiaozhi.runtime.response_gate import curate_final_reply, is_write_operation
 from xiaozhi.runtime.state import TurnState
@@ -432,7 +433,7 @@ class EnginePhases:
             max_tool_calls=self.max_tool_calls,
             tool_failure_threshold=self.tool_failure_threshold,
             tool_registry=self.tool_registry,
-            task_tracker=self.task_tracker,
+            task_tracker=getattr(state, "task_tracker", None) or self.task_tracker,
             secure_executor=self.secure_executor,
         ):
             yield _ev
@@ -700,77 +701,131 @@ class EnginePhases:
             return
 
         call_id = f"auto-{record.approval_id}"
-        # ---- B3-2：审批兜底路径同样受写操作 STARTED 强保证约束 ----
-        start = None
-        if self.task_tracker is not None:
-            start = await run_sync_io(
-                self.task_tracker.try_tool_started, call_id, tool_name, args
-            )
-        tool_exec_id = start.tool_execution_id if start else None
-        start_failed = bool(start and start.status is ToolStartStatus.FAILED)
-        if start_failed:
-            self.metrics.inc("task_started_failed_total")
-
-        yield ToolExecuteEvent(
-            trace_id=trace_id,
-            metadata={
-                "tool_name": tool_name,
-                "tool_id": call_id,
-                "approval_auto_execution": True,
-            },
+        # B3-3：优先用本次 Run 的独立绑定（run() 派生），避免并发请求共用
+        # 单例 tracker；直接单测没有 state.task_tracker 时回退 self.task_tracker。
+        tracker = getattr(state, "task_tracker", None) or self.task_tracker
+        log_context = (
+            f"trace={trace_id} tool={tool_name} approval={record.approval_id}"
         )
+        tool_exec_id = None
+        start_failed = False
+        result_known = False
+        tool_result = None
+        # B3-3：取消保护覆盖「STARTED 落库 → 执行 → 终态落库」整段
+        # （与 ToolCoordinator 同口径，共用 settle_cancelled_tool）。
+        try:
+            # ---- B3-2：审批兜底路径同样受写操作 STARTED 强保证约束 ----
+            start = None
+            if tracker is not None:
+                start = await run_sync_io(
+                    tracker.try_tool_started, call_id, tool_name, args
+                )
+            tool_exec_id = start.tool_execution_id if start else None
+            start_failed = bool(start and start.status is ToolStartStatus.FAILED)
+            if start_failed:
+                self.metrics.inc("task_started_failed_total")
 
-        with trace_span("tool.execute", trace_id=trace_id) as tool_span:
-            tool_span.set_attribute("tool_name", tool_name)
-            tool_span.set_attribute("approval_auto_execution", True)
-            tool_span.set_attribute("approval_id", record.approval_id)
-            if start_failed and tool_name in WRITE_TOOL_NAMES:
-                # 规则 8：关键记录不可写 → 即使已有用户审批也拒绝进入副作用阶段
-                self.metrics.inc("task_started_failed_write_total")
-                tool_span.set_error("task_start_failed")
+            yield ToolExecuteEvent(
+                trace_id=trace_id,
+                metadata={
+                    "tool_name": tool_name,
+                    "tool_id": call_id,
+                    "approval_auto_execution": True,
+                },
+            )
+
+            with trace_span("tool.execute", trace_id=trace_id) as tool_span:
+                tool_span.set_attribute("tool_name", tool_name)
+                tool_span.set_attribute("approval_auto_execution", True)
+                tool_span.set_attribute("approval_id", record.approval_id)
+                if start_failed and tool_name in WRITE_TOOL_NAMES:
+                    # 规则 8：关键记录不可写 → 即使已有用户审批也拒绝进入副作用阶段
+                    self.metrics.inc("task_started_failed_write_total")
+                    tool_span.set_error("task_start_failed")
+                    logger.warning(
+                        "审批兜底执行被拒（STARTED 落库失败）："
+                        "trace=%s tool=%s approval=%s",
+                        trace_id,
+                        tool_name,
+                        record.approval_id,
+                    )
+                    tool_result = ToolResult.fail(
+                        f"任务追踪暂不可用，已阻止写操作【{tool_name}】执行，请稍后重试。",
+                        error_type="TaskStartUnavailable",
+                    )
+                else:
+                    try:
+                        tool_result = await self.secure_executor.execute(
+                            SecureToolCall(
+                                tool_name=tool_name,
+                                args=args,
+                                user_id=user_id,
+                                trace_id=trace_id,
+                            ),
+                            tool,
+                        )
+                        result_known = True
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # 兜底：工具异常不外泄
+                        logger.exception("审批兜底执行异常：trace=%s", trace_id)
+                        tool_result = ToolResult.fail(
+                            f"工具执行异常：{type(exc).__name__}",
+                            error_type="ToolExecutionError",
+                        )
+                tool_span.set_attribute("success", tool_result.success)
+                tool_span.set_attribute("result_preview", tool_result.content[:160])
+                if (tool_result.metadata or {}).get("audit_after_failed"):
+                    tool_span.set_attribute("needs_review", True)
+
+            if tool_result.success:
+                state.record_tool_success(tool_name)
+            else:
+                state.record_tool_failure(tool_name, tool_result)
+            # 完成态判定以业务结果为准（Response Gate 与落库都读这份账本）
+            state.record_write_result(tool_name, tool_result)
+
+            meta = tool_result.metadata or {}
+            authoritative_status = meta.get("authoritative_status")
+            if authoritative_status == "UNKNOWN" and tool_name in WRITE_TOOL_NAMES:
+                self.metrics.inc("tool_unknown_total")
+            if meta.get("audit_after_failed"):
+                # B3-3（规则 9）：副作用已提交、审计未落盘 → 待核查，不得假装回滚
+                state.mark_needs_review("audit_after_failed")
+                tracker_mark = getattr(tracker, "mark_needs_review", None)
+                if tracker_mark is not None:
+                    await run_sync_io(tracker_mark, "audit_after_failed")
                 logger.warning(
-                    "审批兜底执行被拒（STARTED 落库失败）：trace=%s tool=%s approval=%s",
+                    "审批兜底工具已执行但执行后审计失败，任务标记待核查："
+                    "trace=%s tool=%s approval=%s",
                     trace_id,
                     tool_name,
                     record.approval_id,
                 )
-                tool_result = ToolResult.fail(
-                    f"任务追踪暂不可用，已阻止写操作【{tool_name}】执行，请稍后重试。",
-                    error_type="TaskStartUnavailable",
+
+            if tracker is not None and not (
+                start_failed and tool_name in WRITE_TOOL_NAMES
+            ):
+                finish_kwargs: Dict[str, Any] = {"success": tool_result.success}
+                if authoritative_status is not None:
+                    finish_kwargs["authoritative_status"] = authoritative_status
+                await run_sync_io(
+                    tracker.tool_finished,
+                    tool_exec_id,
+                    tool_name,
+                    **finish_kwargs,
                 )
-            else:
-                try:
-                    tool_result = await self.secure_executor.execute(
-                        SecureToolCall(
-                            tool_name=tool_name,
-                            args=args,
-                            user_id=user_id,
-                            trace_id=trace_id,
-                        ),
-                        tool,
-                    )
-                except Exception as exc:  # 兜底：工具异常不外泄
-                    logger.exception("审批兜底执行异常：trace=%s", trace_id)
-                    tool_result = ToolResult.fail(
-                        f"工具执行异常：{type(exc).__name__}", error_type="ToolExecutionError"
-                    )
-            tool_span.set_attribute("success", tool_result.success)
-            tool_span.set_attribute("result_preview", tool_result.content[:160])
-
-        if tool_result.success:
-            state.record_tool_success(tool_name)
-        else:
-            state.record_tool_failure(tool_name, tool_result)
-        # 完成态判定以业务结果为准（Response Gate 与落库都读这份账本）
-        state.record_write_result(tool_name, tool_result)
-
-        if self.task_tracker is not None:
-            await run_sync_io(
-                self.task_tracker.tool_finished,
-                tool_exec_id,
-                tool_name,
-                success=tool_result.success,
+        except asyncio.CancelledError:
+            await settle_cancelled_tool(
+                tracker=tracker,
+                metrics=self.metrics,
+                tool_exec_id=tool_exec_id,
+                tool_name=tool_name,
+                tool_result=tool_result,
+                result_known=result_known,
+                log_context=log_context,
             )
+            raise
         self.metrics.record_tool(tool_name, tool_result.success)
         self.metrics.observe("tool_duration_ms", tool_result.execution_time * 1000)
         self.metrics.inc("approval_auto_executions")
@@ -967,18 +1022,30 @@ class EnginePhases:
         if result.degraded:
             self.metrics.inc("degraded_total")
 
-        # ---- Phase 5：任务终态化 ----
-        # 有 error → FAILED；否则 SUCCEEDED。审批短路（等待用户确认）不是
-        # 失败 —— 那种情况任务停在 WAITING_APPROVAL，由审批服务自己的
-        # 状态机管理（approval_requests 表）。
-        if self.task_tracker is not None:
+        # ---- Phase 5：任务终态化（B3-3 终态语义）----
+        # 优先级：异常 → FAILED；执行后审计失败 → NEEDS_REVIEW（待核查）；
+        # 写工具结果未核实 → UNKNOWN（待对账）；审批短路 → WAITING_APPROVAL；
+        # 其余 → SUCCEEDED。取消/客户端断开由 run() 的 finally 收口（不经过这里）。
+        # 短路分支在 task_tracker.begin() 之前返回，state.task_id 为空 → 不收尾。
+        tracker = getattr(state, "task_tracker", None)
+        if tracker is None and state.task_id:
+            tracker = self.task_tracker
+        if tracker is not None and getattr(tracker, "task_id", None):
             if result.error:
                 status = "FAILED"
+            elif state.needs_review:
+                status = "NEEDS_REVIEW"
+            elif state.has_unknown_write:
+                status = "UNKNOWN"
             elif state.approval_required:
                 status = "WAITING_APPROVAL"
             else:
                 status = "SUCCEEDED"
-            await run_sync_io(self.task_tracker.finish, status)
+            # B3-3：先同步锁定终态（取消竞态下 finally 不会改写），再取消免疫落库
+            tracker.lock_status(status)
+            done, _ = await run_sync_io_protected(tracker.finish, status)
+            if not done:
+                raise asyncio.CancelledError
 
         yield AgentEndEvent(
             trace_id=trace_id,

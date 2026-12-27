@@ -5,12 +5,13 @@
 4.x 的四层数据结构（AgentTask / AgentExecution / ToolExecution /
 TaskEvent）落到 MySQL，并提供崩溃恢复扫描。
 
-恢复原则（审计 P1-02 验收 2）：
-    工具执行前先落 STARTED；恢复扫描发现 STARTED 且
-    ``side_effect_committed=1`` 的记录时**只标记 UNKNOWN 并上报**，
-    绝不自动重试 —— 副作用是否真的发生必须先查业务事实
-    （预约表有 uk_appointment_active 唯一约束 + create_if_absent
+恢复原则（审计 P1-02 验收 2，B3-3 收窄）：
+    工具执行前先落 STARTED；恢复扫描发现**写工具**的 STARTED 记录时
+    **只标记 UNKNOWN 并上报**，绝不自动重试 —— 副作用是否真的发生必须先查
+    业务事实（预约表有 uk_appointment_active 唯一约束 + create_if_absent
     原子查重写入兜底，重发同参数会得到"已有预约"而不是重复挂号）。
+    只读工具的 STARTED 在进程崩溃时确定没有外部副作用，只标记 INTERRUPTED，
+    不再制造 phantom UNKNOWN 噪音（B3-2 D2 已知副作用，B3-3 收窄）。
 
 灰度：``task_tracking_enabled=false``（默认）时组合根不装配本仓储，
 引擎 ``task_tracker=None``，行为与 Phase 4 完全一致。
@@ -27,6 +28,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional
 
+from xiaozhi.core.write_tools import WRITE_TOOL_NAMES
 from xiaozhi.repositories.errors import RepositoryUnavailable
 
 
@@ -111,12 +113,15 @@ class RecoveryReport:
 
     interrupted_executions: List[str] = field(default_factory=list)
     unknown_tool_executions: List[str] = field(default_factory=list)
+    # B3-3：只读工具崩溃遗留的 STARTED（确定无副作用，只标 INTERRUPTED）
+    interrupted_tool_executions: List[str] = field(default_factory=list)
     cancelled_waiting_tasks: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict:
         return {
             "interrupted_executions": self.interrupted_executions,
             "unknown_tool_executions": self.unknown_tool_executions,
+            "interrupted_tool_executions": self.interrupted_tool_executions,
             "cancelled_waiting_tasks": self.cancelled_waiting_tasks,
         }
 
@@ -155,8 +160,8 @@ class TaskRepository(ABC):
         """崩溃恢复扫描：
 
         * RUNNING 且超时无更新的 execution → INTERRUPTED，其 task → FAILED；
-        * 仍处 STARTED 的 tool_execution → UNKNOWN（**只标记**，副作用是否
-          发生由调用方查业务事实）；
+        * 仍处 STARTED 的**写工具** tool_execution → UNKNOWN（**只标记**，
+          副作用是否发生由调用方查业务事实）；只读工具 → INTERRUPTED；
         * WAITING_APPROVAL 且超时的 task → CANCELLED（验收 3：过期关闭）。
         """
 
@@ -260,8 +265,17 @@ class InMemoryTaskRepository(TaskRepository):
                 started = _parse_dt(record.started_at)
                 if started and started > cutoff:
                     continue
-                record.status = "UNKNOWN"
-                report.unknown_tool_executions.append(record.tool_execution_id)
+                record.ended_at = now_str()
+                # B3-3：UNKNOWN 只留给可能产生外部副作用的写工具；
+                # 只读工具崩溃遗留的 STARTED 标 INTERRUPTED，避免 phantom UNKNOWN。
+                if record.tool_name in WRITE_TOOL_NAMES:
+                    record.status = "UNKNOWN"
+                    report.unknown_tool_executions.append(record.tool_execution_id)
+                else:
+                    record.status = "INTERRUPTED"
+                    report.interrupted_tool_executions.append(
+                        record.tool_execution_id
+                    )
             for task in self._tasks.values():
                 if task.status != "WAITING_APPROVAL":
                     continue
@@ -549,22 +563,31 @@ class MySQLTaskRepository(TaskRepository):
                 )
                 cursor2.close()
                 report.interrupted_executions.append(row["execution_id"])
-            # 2) STARTED tool_executions → UNKNOWN（只标记，副作用须查业务事实）
+            # 2) STARTED tool_executions：写工具 → UNKNOWN，只读 → INTERRUPTED
+            #    （只标记，绝不重试；B3-3 收窄 UNKNOWN 到写工具）
             cursor.execute(
-                "SELECT tool_execution_id FROM tool_executions WHERE status='STARTED'"
+                "SELECT tool_execution_id, tool_name FROM tool_executions"
+                " WHERE status='STARTED'"
                 " AND started_at < NOW() - INTERVAL %s SECOND",
                 (max(1, int(stale_after_seconds)),),
             )
             stale_tools = cursor.fetchall()
             for row in stale_tools:
+                if row["tool_name"] in WRITE_TOOL_NAMES:
+                    new_status = "UNKNOWN"
+                    report.unknown_tool_executions.append(row["tool_execution_id"])
+                else:
+                    new_status = "INTERRUPTED"
+                    report.interrupted_tool_executions.append(
+                        row["tool_execution_id"]
+                    )
                 cursor2 = conn.cursor()
                 cursor2.execute(
-                    "UPDATE tool_executions SET status='UNKNOWN'"
+                    "UPDATE tool_executions SET status=%s, ended_at=%s"
                     " WHERE tool_execution_id=%s AND status='STARTED'",
-                    (row["tool_execution_id"],),
+                    (new_status, now_str(), row["tool_execution_id"]),
                 )
                 cursor2.close()
-                report.unknown_tool_executions.append(row["tool_execution_id"])
             # 3) 超时 WAITING_APPROVAL tasks → CANCELLED（过期关闭）
             cursor.execute(
                 "SELECT task_id FROM agent_tasks WHERE status='WAITING_APPROVAL'"
